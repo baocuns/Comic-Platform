@@ -47,6 +47,10 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
 
     notificationStore.fetchUnreadCount(accessToken);
 
+    if (!process.env.NEXT_PUBLIC_API_URL) {
+      return;
+    }
+
     let refreshedOnAuthError = false;
     const socket = io(getSocketOrigin(), {
       auth: { token: accessToken },

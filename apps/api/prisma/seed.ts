@@ -13,7 +13,7 @@ import {
   ReportTargetType,
   UserRole,
 } from '@prisma/client';
-import * as bcrypt from 'bcrypt';
+import * as bcrypt from 'bcryptjs';
 import { normalizeSearchText } from 'shared';
 
 const prisma = new PrismaClient();

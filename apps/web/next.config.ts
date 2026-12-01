@@ -1,8 +1,14 @@
 import type { NextConfig } from 'next';
 
-const apiOrigin = (process.env.API_URL || 'http://127.0.0.1:4000').replace(/\/$/, '');
+const configuredApiUrl = process.env.API_URL?.trim();
+const isLocalPlaceholder =
+  !!configuredApiUrl &&
+  /^https?:\/\/(localhost|127\.0\.0\.1):4000(\/|$)/i.test(configuredApiUrl) &&
+  process.env.USE_EXTERNAL_API !== 'true';
+const apiOrigin = configuredApiUrl && !isLocalPlaceholder ? configuredApiUrl.replace(/\/$/, '') : '';
 
 const nextConfig: NextConfig = {
+  output: 'standalone',
   transpilePackages: ['shared'],
   images: {
     unoptimized: true,
@@ -11,6 +17,7 @@ const nextConfig: NextConfig = {
     '192.168.1.*',
     '*.local',
     'localhost:3000',
+    '*.run.app',
     '*.trycloudflare.com',
     '*.loca.lt',
     '*.ngrok-free.app',
@@ -22,7 +29,6 @@ const nextConfig: NextConfig = {
         source: '/:path*',
         headers: [
           { key: 'X-Content-Type-Options', value: 'nosniff' },
-          { key: 'X-Frame-Options', value: 'DENY' },
           { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
           { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' },
         ],
@@ -31,14 +37,18 @@ const nextConfig: NextConfig = {
   },
   async rewrites() {
     return [
-      {
-        source: '/v1/:path*',
-        destination: `${apiOrigin}/v1/:path*`,
-      },
-      {
-        source: '/uploads/:path*',
-        destination: `${apiOrigin}/uploads/:path*`,
-      },
+      ...(apiOrigin
+        ? [
+            {
+              source: '/v1/:path*',
+              destination: `${apiOrigin}/v1/:path*`,
+            },
+            {
+              source: '/uploads/:path*',
+              destination: `${apiOrigin}/uploads/:path*`,
+            },
+          ]
+        : []),
       {
         source: '/@:username',
         destination: '/user/:username',

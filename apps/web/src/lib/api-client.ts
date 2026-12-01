@@ -5,9 +5,15 @@ function getDefaultApiUrl(): string {
     }
     return '/v1';
   }
-  return process.env.API_URL
-    ? `${process.env.API_URL}/v1`
-    : process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:4000/v1';
+  const apiUrl = process.env.API_URL?.trim();
+  const isLocalPlaceholder =
+    !!apiUrl &&
+    /^https?:\/\/(localhost|127\.0\.0\.1):4000(\/|$)/i.test(apiUrl) &&
+    process.env.USE_EXTERNAL_API !== 'true';
+  if (apiUrl && !isLocalPlaceholder) {
+    return `${apiUrl.replace(/\/$/, '')}/v1`;
+  }
+  return `http://127.0.0.1:${process.env.PORT || 3000}/v1`;
 }
 
 export interface FetchOptions extends RequestInit {

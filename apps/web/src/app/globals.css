@@ -66,8 +66,8 @@
   --color-warm: var(--accent-warm);
   --color-warm-hover: var(--accent-warm-hover);
   --color-warm-soft: var(--accent-warm-soft);
-  --font-sans: var(--font-sans), system-ui, sans-serif;
-  --font-serif: var(--font-serif), Georgia, serif;
+  --font-sans: 'Be Vietnam Pro', system-ui, sans-serif;
+  --font-serif: 'Lora', Georgia, serif;
 }
 
 html {

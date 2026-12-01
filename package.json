@@ -2,20 +2,24 @@
   "name": "comic-platform",
   "version": "0.1.0",
   "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
-    "dev": "turbo run dev",
-    "build": "turbo run build",
-    "lint": "turbo run lint",
+    "dev": "npm run dev --workspace=apps/web",
+    "build": "npm run build --workspace=packages/shared && npm run build --workspace=apps/web",
+    "start": "npm run start --workspace=apps/web",
+    "lint": "npm run lint --workspace=apps/web",
     "type-check": "turbo run type-check",
     "clean": "turbo run clean",
-    "db:migrate": "pnpm --filter api prisma migrate dev",
-    "db:push": "pnpm --filter api prisma db push",
-    "db:seed": "pnpm --filter api prisma db seed",
-    "db:studio": "pnpm --filter api prisma studio"
+    "db:migrate": "npm --workspace=apps/api exec prisma -- migrate dev",
+    "db:push": "npm --workspace=apps/api exec prisma -- db push",
+    "db:seed": "npm --workspace=apps/api exec prisma -- db seed",
+    "db:studio": "npm --workspace=apps/api exec prisma -- studio"
   },
   "devDependencies": {
     "turbo": "^2.4.0",
     "prettier": "^3.5.0"
-  },
-  "packageManager": "pnpm@9.15.0"
+  }
 }

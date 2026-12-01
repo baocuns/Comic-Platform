@@ -6,11 +6,25 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   private readonly logger = new Logger(PrismaService.name);
 
   async onModuleInit() {
-    await this.$connect();
-    this.logger.log('✅ PostgreSQL connected via Prisma');
+    if (!process.env.DATABASE_URL) {
+      this.logger.warn('[AI Studio] DATABASE_URL not configured — Prisma connection skipped');
+      return;
+    }
+    try {
+      await this.$connect();
+      this.logger.log('✅ PostgreSQL connected via Prisma');
+    } catch (err) {
+      this.logger.warn(
+        `[AI Studio] PostgreSQL not reachable — continuing in offline mode: ${(err as Error).message}`,
+      );
+    }
   }
 
   async onModuleDestroy() {
-    await this.$disconnect();
+    try {
+      await this.$disconnect();
+    } catch {
+      // Ignore disconnect errors when offline
+    }
   }
 }

@@ -16,6 +16,8 @@ import {
   PenTool,
   Sun,
   Moon,
+  LayoutDashboard,
+  Crown,
 } from 'lucide-react';
 import { useAuthStore } from '@/stores/auth-store';
 import { useTheme } from '@/components/providers/theme-provider';
@@ -32,7 +34,9 @@ export function MobileDrawer({ open, onClose }: MobileDrawerProps) {
   const { user, logout } = useAuthStore();
   const { theme, toggleTheme } = useTheme();
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -52,6 +56,8 @@ export function MobileDrawer({ open, onClose }: MobileDrawerProps) {
 
   const navItems = [
     { href: '/', label: 'Trang chủ', icon: Home },
+    { href: '/dashboard', label: 'Bảng điều khiển & Ví Xu', icon: LayoutDashboard },
+    { href: '/dashboard/plans', label: 'Gói Plus · Pro · Ultra', icon: Crown },
     { href: '/comics', label: 'Khám phá truyện', icon: Compass },
     { href: '/rankings', label: 'Bảng xếp hạng', icon: Trophy },
     { href: '/cultivation', label: 'Tàng Kinh Các · Tu Luyện', icon: Sparkles },

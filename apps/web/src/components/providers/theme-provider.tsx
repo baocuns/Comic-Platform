@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from 'react';
 
 type Theme = 'light' | 'dark';
 
@@ -16,33 +16,62 @@ const ThemeContext = createContext<ThemeContextValue>({
   toggleTheme: () => {},
 });
 
+const themeListeners = new Set<() => void>();
+
+function emitThemeChange() {
+  themeListeners.forEach((listener) => listener());
+}
+
+function subscribeTheme(listener: () => void) {
+  themeListeners.add(listener);
+  if (typeof window !== 'undefined') {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'theme') listener();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      themeListeners.delete(listener);
+      window.removeEventListener('storage', onStorage);
+    };
+  }
+  return () => {
+    themeListeners.delete(listener);
+  };
+}
+
+function getClientThemeSnapshot(): Theme {
+  try {
+    const saved = localStorage.getItem('theme');
+    if (saved === 'dark' || saved === 'light') return saved;
+    return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+  } catch {
+    return 'light';
+  }
+}
+
+function getServerThemeSnapshot(): Theme {
+  return 'light';
+}
+
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [theme, setThemeState] = useState<Theme>('light');
+  const theme = useSyncExternalStore(
+    subscribeTheme,
+    getClientThemeSnapshot,
+    getServerThemeSnapshot,
+  );
 
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem('theme') as Theme | null;
-      const initial: Theme =
-        saved === 'dark' || saved === 'light'
-          ? saved
-          : document.documentElement.classList.contains('dark')
-            ? 'dark'
-            : 'light';
-      setThemeState(initial);
-      document.documentElement.classList.toggle('dark', initial === 'dark');
-    } catch {
-      // Ignore storage errors
-    }
-  }, []);
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+  }, [theme]);
 
   const setTheme = useCallback((next: Theme) => {
-    setThemeState(next);
     try {
       localStorage.setItem('theme', next);
     } catch {
       // Ignore storage errors
     }
     document.documentElement.classList.toggle('dark', next === 'dark');
+    emitThemeChange();
   }, []);
 
   const toggleTheme = useCallback(() => {

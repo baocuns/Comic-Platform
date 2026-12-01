@@ -1,5 +1,6 @@
 import { Controller, Get, Post, Patch, Param, ParseUUIDPipe, Query, Body } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { UserRole } from '@prisma/client';
 import { CULTIVATION_REALMS } from 'shared';
 import { GamificationService } from './gamification.service';
@@ -41,12 +42,14 @@ export class GamificationController {
   }
 
   @ApiBearerAuth()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('check-in')
   checkIn(@CurrentUser('sub') userId: string) {
     return this.gamification.processDailyCheckIn(userId, false);
   }
 
   @ApiBearerAuth()
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @Post('quests/:questId/claim')
   claimQuest(
     @CurrentUser('sub') userId: string,

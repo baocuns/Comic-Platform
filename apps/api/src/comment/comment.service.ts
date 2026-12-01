@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ApprovalStatus, ComicStatus, NotificationType, Prisma, UserRole } from '@prisma/client';
+import { isEligibleForCommentReward } from 'shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
 import { GamificationService } from '../gamification/gamification.service';
@@ -210,7 +211,7 @@ export class CommentService {
 
     await this.redis.del(`comic:${comic.slug}`);
 
-    if (comic.authorId !== userId) {
+    if (comic.authorId !== userId && isEligibleForCommentReward(content)) {
       this.gamification.awardComment(userId, comment.id).catch(() => {});
     }
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Eye, EyeOff, LogIn, Sparkles } from 'lucide-react';
@@ -27,13 +27,13 @@ export default function LoginPage() {
   const { login, isLoading } = useAuthStore();
   const { toast } = useToast();
 
-  const [redirectTo, setRedirectTo] = useState('/');
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
+  const getRedirectTarget = () => {
+    if (typeof window === 'undefined') return '/';
     const params = new URLSearchParams(window.location.search);
-    setRedirectTo(sanitizeInternalUrl(params.get('redirect') || params.get('next')));
-  }, []);
+    return sanitizeInternalUrl(params.get('redirect') || params.get('next'));
+  };
 
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -53,7 +53,7 @@ export default function LoginPage() {
     try {
       await login(cleanId, password);
       toast.success('Đăng nhập thành công!');
-      router.push(redirectTo);
+      router.push(getRedirectTarget());
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Đăng nhập thất bại');
     } finally {
@@ -153,7 +153,7 @@ export default function LoginPage() {
 
           <GoogleSignInButton
             mode="login"
-            onSuccess={() => router.push(redirectTo)}
+            onSuccess={() => router.push(getRedirectTarget())}
             onError={setError}
           />
 

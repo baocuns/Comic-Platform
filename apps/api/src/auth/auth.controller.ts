@@ -37,7 +37,7 @@ export class AuthController {
       userAgent: req.headers['user-agent'],
       ipAddress: req.ip,
     });
-    this.setRefreshTokenCookie(res, result.refreshToken);
+    this.setRefreshTokenCookie(res, result.refreshToken, req);
     return {
       user: result.user,
       accessToken: result.accessToken,
@@ -58,7 +58,7 @@ export class AuthController {
       userAgent: req.headers['user-agent'],
       ipAddress: req.ip,
     });
-    this.setRefreshTokenCookie(res, result.refreshToken);
+    this.setRefreshTokenCookie(res, result.refreshToken, req);
     return {
       user: result.user,
       accessToken: result.accessToken,
@@ -80,7 +80,7 @@ export class AuthController {
       userAgent: req.headers['user-agent'],
       ipAddress: req.ip,
     });
-    this.setRefreshTokenCookie(res, result.refreshToken);
+    this.setRefreshTokenCookie(res, result.refreshToken, req);
     return {
       user: result.user,
       accessToken: result.accessToken,
@@ -92,6 +92,7 @@ export class AuthController {
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   async refresh(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    this.assertTrustedOrigin(req);
     const refreshToken = req.cookies?.['refresh_token'];
     if (!refreshToken) {
       throw new UnauthorizedException('Không tìm thấy phiên đăng nhập');
@@ -101,7 +102,7 @@ export class AuthController {
       userAgent: req.headers['user-agent'],
       ipAddress: req.ip,
     });
-    this.setRefreshTokenCookie(res, tokens.refreshToken);
+    this.setRefreshTokenCookie(res, tokens.refreshToken, req);
 
     return {
       user: tokens.user,
@@ -118,9 +119,10 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ) {
+    this.assertTrustedOrigin(req);
     const refreshToken = req.cookies?.['refresh_token'];
     await this.authService.logout(sessionId, refreshToken);
-    res.clearCookie('refresh_token', this.getRefreshCookieOptions());
+    res.clearCookie('refresh_token', this.getRefreshCookieOptions(req));
     return { message: 'Đăng xuất thành công' };
   }
 
@@ -137,21 +139,59 @@ export class AuthController {
     return this.authService.changePassword(userId, dto);
   }
 
-  private getRefreshCookieOptions(): CookieOptions {
-    const rawSameSite = (process.env.COOKIE_SAME_SITE || 'lax').toLowerCase();
+  private assertTrustedOrigin(req: Request) {
+    const origin = req.headers.origin;
+    if (!origin) return;
+    const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();
+    const host = forwardedHost || req.headers.host;
+    const configured = (process.env.APP_URL || '')
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (configured.includes(origin)) return;
+    try {
+      const parsed = new URL(origin);
+      if (host && parsed.host === host) return;
+      if (
+        process.env.NODE_ENV === 'development' &&
+        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname.endsWith('.run.app'))
+      ) {
+        return;
+      }
+    } catch {
+      // Invalid origin
+    }
+    throw new UnauthorizedException('Nguồn yêu cầu không hợp lệ');
+  }
+
+  private isSecureRequest(req?: Request): boolean {
+    if (!req) return process.env.NODE_ENV === 'production';
+    const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
+    return Boolean(req.secure || forwardedProto === 'https');
+  }
+
+  private getRefreshCookieOptions(req?: Request): CookieOptions {
+    const rawSameSite = process.env.COOKIE_SAME_SITE?.trim().toLowerCase();
+    const isHttps = this.isSecureRequest(req);
     const sameSite: 'lax' | 'strict' | 'none' =
-      rawSameSite === 'strict' || rawSameSite === 'none' ? rawSameSite : 'lax';
+      rawSameSite === 'strict' || rawSameSite === 'none' || rawSameSite === 'lax'
+        ? rawSameSite
+        : isHttps
+          ? 'none'
+          : 'lax';
+    const secure = sameSite === 'none' ? true : isHttps;
     return {
       httpOnly: true,
-      secure: sameSite === 'none' ? true : process.env.NODE_ENV === 'production',
+      secure,
       sameSite,
+      ...(sameSite === 'none' ? { partitioned: true } : {}),
       path: '/v1/auth',
     };
   }
 
-  private setRefreshTokenCookie(res: Response, token: string) {
+  private setRefreshTokenCookie(res: Response, token: string, req?: Request) {
     res.cookie('refresh_token', token, {
-      ...this.getRefreshCookieOptions(),
+      ...this.getRefreshCookieOptions(req),
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
   }

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Bookmark, History, Trash2, Heart, BookOpen, Clock, Unlock, Coins, Receipt } from 'lucide-react';
 import {
@@ -31,13 +31,22 @@ export function LibraryView({ defaultTab = 'bookmarks' }: { defaultTab?: 'bookma
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [serverHistory, setServerHistory] = useState<HistoryItem[]>([]);
   const [unlockedChapters, setUnlockedChapters] = useState<ChapterPurchaseItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
-  const loadData = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    try {
-      if (accessToken) {
+  const fetchKey = accessToken ? `${tab}:${statusFilter}:${accessToken}` : null;
+  const loading = Boolean(fetchKey && loadedKey !== fetchKey);
+
+  useEffect(() => {
+    useReadingHistoryStore.getState().hydrate();
+  }, []);
+
+  useEffect(() => {
+    if (!accessToken || !fetchKey) return;
+    const controller = new AbortController();
+
+    const run = async () => {
+      try {
         if (tab === 'bookmarks') {
           const qs =
             statusFilter === 'FAVORITE'
@@ -47,36 +56,32 @@ export function LibraryView({ defaultTab = 'bookmarks' }: { defaultTab?: 'bookma
                 : '';
           const res = await api.get<{ data: BookmarkItem[] }>(`/bookmarks${qs}`, {
             token: accessToken,
-            signal,
+            signal: controller.signal,
           });
-          if (!signal?.aborted) setBookmarks(res.data || []);
+          if (!controller.signal.aborted) setBookmarks(res.data || []);
         } else if (tab === 'unlocked') {
           const res = await api.get<{ data: PurchaseHistoryResponse }>('/chapters/purchases?limit=30', {
             token: accessToken,
-            signal,
+            signal: controller.signal,
           });
-          if (!signal?.aborted) setUnlockedChapters(res.data?.items || []);
+          if (!controller.signal.aborted) setUnlockedChapters(res.data?.items || []);
         } else {
           const res = await api.get<{ data: HistoryItem[] }>('/history', {
             token: accessToken,
-            signal,
+            signal: controller.signal,
           });
-          if (!signal?.aborted) setServerHistory(res.data || []);
+          if (!controller.signal.aborted) setServerHistory(res.data || []);
         }
+      } catch {
+        // Ignore abort / network errors
+      } finally {
+        if (!controller.signal.aborted) setLoadedKey(fetchKey);
       }
-    } catch {
-      // Ignore abort / network errors
-    } finally {
-      if (!signal?.aborted) setLoading(false);
-    }
-  }, [accessToken, tab, statusFilter]);
+    };
 
-  useEffect(() => {
-    localHistory.hydrate();
-    const controller = new AbortController();
-    loadData(controller.signal);
+    void run();
     return () => controller.abort();
-  }, [loadData]);
+  }, [accessToken, tab, statusFilter, fetchKey]);
 
   const handleStatusChange = async (comicId: string, nextStatus: ReadingListStatus) => {
     if (!accessToken) return;

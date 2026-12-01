@@ -34,9 +34,9 @@ export default function StudioComicsPage() {
   const [creating, setCreating] = useState(false);
   const [deleteId, setDeleteId] = useState<string | null>(null);
 
-  const loadComics = useCallback(async () => {
+  const loadComics = useCallback(async (showSpinner = true) => {
     if (!accessToken) return;
-    setLoading(true);
+    if (showSpinner) setLoading(true);
     try {
       const [cRes, gRes] = await Promise.all([
         api.get<{ data: ComicSummary[] }>('/comics/mine', { token: accessToken }),
@@ -44,14 +44,36 @@ export default function StudioComicsPage() {
       ]);
       setComics(cRes.data || []);
       setGenres(gRes.data || []);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Không thể tải danh sách truyện');
     } finally {
       setLoading(false);
     }
-  }, [accessToken]);
+  }, [accessToken, toast]);
 
   useEffect(() => {
-    loadComics();
-  }, [loadComics]);
+    if (!accessToken) return;
+    let active = true;
+    Promise.all([
+      api.get<{ data: ComicSummary[] }>('/comics/mine', { token: accessToken }),
+      api.get<{ data: GenreItem[] }>('/genres'),
+    ])
+      .then(([cRes, gRes]) => {
+        if (!active) return;
+        setComics(cRes.data || []);
+        setGenres(gRes.data || []);
+      })
+      .catch((err) => {
+        if (!active) return;
+        toast.error(err instanceof ApiError ? err.message : 'Không thể tải danh sách truyện');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [accessToken, toast]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();

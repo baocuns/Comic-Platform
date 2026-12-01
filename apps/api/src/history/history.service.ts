@@ -1,5 +1,6 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { ApprovalStatus, ComicStatus } from '@prisma/client';
+import { isEligibleForReadReward } from 'shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { GamificationService } from '../gamification/gamification.service';
 import { UpsertHistoryDto } from './dto/history.dto';
@@ -96,16 +97,15 @@ export class HistoryService {
       data: { lastChapterId: dto.chapterId, lastPage: boundedLastPage },
     });
 
-    if (!existing && !isOwnComic) {
-      const awarded = await this.gamification.awardReadChapter(userId, dto.chapterId).catch(() => false);
-      if (awarded) {
-        await this.prisma.user
-          .update({
-            where: { id: userId },
-            data: { chaptersReadCount: { increment: 1 } },
-          })
-          .catch(() => {});
-      }
+    if (
+      isEligibleForReadReward({
+        lastPage: boundedLastPage,
+        totalPages,
+        isCompleted: record.isCompleted,
+        isOwnComic,
+      })
+    ) {
+      await this.gamification.awardReadChapter(userId, dto.chapterId, true).catch(() => false);
     }
 
     return record;

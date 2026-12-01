@@ -26,8 +26,11 @@ export default function NewsDetailPage() {
   const [related, setRelated] = useState<NewsItem[]>([]);
   const [comments, setComments] = useState<CommentItem[]>([]);
   const [commentTotal, setCommentTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const fetchKey = slug && isHydrated ? `${slug}:${accessToken || 'guest'}` : null;
+  const loading = !fetchKey || loadedKey !== fetchKey;
 
   const loadComments = useCallback(async (articleId: string, signal?: AbortSignal) => {
     try {
@@ -45,13 +48,8 @@ export default function NewsDetailPage() {
   }, []);
 
   useEffect(() => {
-    if (!slug || !isHydrated) return;
+    if (!slug || !isHydrated || !fetchKey) return;
     const controller = new AbortController();
-    setLoading(true);
-    setArticle(null);
-    setRelated([]);
-    setComments([]);
-    setCommentTotal(0);
 
     Promise.all([
       api.get<{ data: NewsItem }>(`/news/${slug}`, { token: accessToken, signal: controller.signal }),
@@ -63,17 +61,24 @@ export default function NewsDetailPage() {
         if (controller.signal.aborted) return;
         setArticle(artRes.data);
         setRelated(relRes.data || []);
-        loadComments(artRes.data.id, controller.signal);
+        setComments([]);
+        setCommentTotal(0);
+        void loadComments(artRes.data.id, controller.signal);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setArticle(null);
+        if (!controller.signal.aborted) {
+          setArticle(null);
+          setRelated([]);
+          setComments([]);
+          setCommentTotal(0);
+        }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) setLoadedKey(fetchKey);
       });
 
     return () => controller.abort();
-  }, [slug, isHydrated, accessToken, loadComments]);
+  }, [slug, isHydrated, accessToken, fetchKey, loadComments]);
 
   const handleToggleLike = async () => {
     if (!article) return;

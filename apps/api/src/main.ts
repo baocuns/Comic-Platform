@@ -41,10 +41,26 @@ async function bootstrap() {
     ? process.env.APP_URL.split(',').map((url) => url.trim()).filter(Boolean)
     : ['http://localhost:3000'];
 
+  const isAllowedDevOrigin = (origin?: string) => {
+    if (!origin) return true;
+    if (configuredOrigins.includes(origin)) return true;
+    try {
+      const { hostname } = new URL(origin);
+      return (
+        hostname === 'localhost' ||
+        hostname === '127.0.0.1' ||
+        hostname.endsWith('.local') ||
+        hostname.endsWith('.run.app')
+      );
+    } catch {
+      return false;
+    }
+  };
+
   app.enableCors({
     origin: isDev
-      ? (_origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-          callback(null, true);
+      ? (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
+          callback(null, isAllowedDevOrigin(origin));
         }
       : configuredOrigins,
     credentials: true,

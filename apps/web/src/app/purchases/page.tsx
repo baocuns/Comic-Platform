@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
   BookOpen,
@@ -12,12 +12,13 @@ import {
   Unlock,
   Wallet,
 } from 'lucide-react';
-import type {
-  ChapterPurchaseItem,
-  PaginationMeta,
-  PurchaseHistoryResponse,
-  PurchaseHistorySummary,
-  RewardTransactionItem,
+import {
+  getRewardSourceLabel,
+  type ChapterPurchaseItem,
+  type PaginationMeta,
+  type PurchaseHistoryResponse,
+  type PurchaseHistorySummary,
+  type RewardTransactionItem,
 } from 'shared';
 import { api } from '@/lib/api-client';
 import { formatDate, formatRelativeTime } from '@/lib/format';
@@ -26,17 +27,6 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Tabs } from '@/components/ui/tabs';
-
-const SOURCE_LABELS: Record<string, string> = {
-  unlock_chapter: 'Mở khóa chương VIP',
-  daily_checkin: 'Điểm danh hàng ngày',
-  quest_claim: 'Thưởng nhiệm vụ Tu Luyện',
-  level_up: 'Thưởng đột phá cảnh giới',
-  author_revenue: 'Doanh thu tác giả',
-  welcome_bonus: 'Quà tân thủ',
-  comment_reward: 'Thưởng bình luận',
-  rating_reward: 'Thưởng đánh giá',
-};
 
 export default function PurchasesPage() {
   const { user, accessToken } = useAuthStore();
@@ -49,76 +39,78 @@ export default function PurchasesPage() {
   const [purchasePage, setPurchasePage] = useState(1);
   const [searchInput, setSearchInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
-  const [loadingPurchases, setLoadingPurchases] = useState(true);
+  const [loadedPurchasesKey, setLoadedPurchasesKey] = useState<string | null>(null);
 
   // Coin ledger state
   const [transactions, setTransactions] = useState<RewardTransactionItem[]>([]);
   const [txMeta, setTxMeta] = useState<PaginationMeta | null>(null);
   const [txPage, setTxPage] = useState(1);
-  const [loadingTx, setLoadingTx] = useState(false);
+  const [loadedTxKey, setLoadedTxKey] = useState<string | null>(null);
 
-  const loadPurchases = useCallback(async (signal?: AbortSignal) => {
-    if (!accessToken) return;
-    setLoadingPurchases(true);
-    try {
-      const params = new URLSearchParams({
-        page: String(purchasePage),
-        limit: '15',
-      });
-      if (searchQuery.trim()) params.set('search', searchQuery.trim());
+  const purchasesFetchKey = accessToken
+    ? `${purchasePage}:${searchQuery.trim()}:${accessToken}`
+    : null;
+  const loadingPurchases = Boolean(purchasesFetchKey && loadedPurchasesKey !== purchasesFetchKey);
 
-      const res = await api.get<{ data: PurchaseHistoryResponse }>(
-        `/chapters/purchases?${params.toString()}`,
-        { token: accessToken, signal },
-      );
-      if (!signal?.aborted) {
-        setPurchases(res.data?.items || []);
-        setSummary(res.data?.summary || null);
-        setPurchaseMeta(res.data?.meta || null);
-      }
-    } catch {
-      // Ignore abort / network errors
-    } finally {
-      if (!signal?.aborted) setLoadingPurchases(false);
-    }
-  }, [accessToken, purchasePage, searchQuery]);
-
-  const loadTransactions = useCallback(async (signal?: AbortSignal) => {
-    if (!accessToken) return;
-    setLoadingTx(true);
-    try {
-      const res = await api.get<{ data: RewardTransactionItem[]; meta: PaginationMeta }>(
-        `/gamification/transactions?currency=COIN&page=${txPage}&limit=20`,
-        { token: accessToken, signal },
-      );
-      if (!signal?.aborted) {
-        setTransactions(res.data || []);
-        setTxMeta(res.meta || null);
-      }
-    } catch {
-      // Ignore
-    } finally {
-      if (!signal?.aborted) setLoadingTx(false);
-    }
-  }, [accessToken, txPage]);
+  const txFetchKey =
+    accessToken && tab === 'transactions' ? `${txPage}:${accessToken}` : null;
+  const loadingTx = Boolean(txFetchKey && loadedTxKey !== txFetchKey);
 
   useEffect(() => {
-    if (!accessToken) {
-      setLoadingPurchases(false);
-      return;
-    }
+    if (!accessToken || !purchasesFetchKey) return;
     const controller = new AbortController();
-    loadPurchases(controller.signal);
+    const params = new URLSearchParams({
+      page: String(purchasePage),
+      limit: '15',
+    });
+    if (searchQuery.trim()) params.set('search', searchQuery.trim());
+
+    api
+      .get<{ data: PurchaseHistoryResponse }>(`/chapters/purchases?${params.toString()}`, {
+        token: accessToken,
+        signal: controller.signal,
+      })
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setPurchases(res.data?.items || []);
+          setSummary(res.data?.summary || null);
+          setPurchaseMeta(res.data?.meta || null);
+        }
+      })
+      .catch(() => {
+        // Ignore abort / network errors
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadedPurchasesKey(purchasesFetchKey);
+      });
+
     return () => controller.abort();
-  }, [accessToken, loadPurchases]);
+  }, [accessToken, purchasePage, searchQuery, purchasesFetchKey]);
 
   useEffect(() => {
-    if (accessToken && tab === 'transactions') {
-      const controller = new AbortController();
-      loadTransactions(controller.signal);
-      return () => controller.abort();
-    }
-  }, [accessToken, tab, loadTransactions]);
+    if (!accessToken || !txFetchKey) return;
+    const controller = new AbortController();
+
+    api
+      .get<{ data: RewardTransactionItem[]; meta: PaginationMeta }>(
+        `/gamification/transactions?currency=COIN&page=${txPage}&limit=20`,
+        { token: accessToken, signal: controller.signal },
+      )
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setTransactions(res.data || []);
+          setTxMeta(res.meta || null);
+        }
+      })
+      .catch(() => {
+        // Ignore
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadedTxKey(txFetchKey);
+      });
+
+    return () => controller.abort();
+  }, [accessToken, txPage, txFetchKey]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -168,12 +160,26 @@ export default function PurchasesPage() {
           </p>
         </div>
 
-        <Link href="/cultivation">
-          <Button variant="warm" size="sm">
-            <Sparkles className="h-4 w-4" />
-            <span>Kiếm thêm Xu</span>
-          </Button>
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link href="/dashboard/wallet">
+            <Button variant="outline" size="sm">
+              <Wallet className="h-4 w-4" />
+              <span>Ví Xu & Nạp rút</span>
+            </Button>
+          </Link>
+          <Link href="/dashboard/billing">
+            <Button variant="primary" size="sm">
+              <Receipt className="h-4 w-4" />
+              <span>Bảng điều khiển Chi tiêu</span>
+            </Button>
+          </Link>
+          <Link href="/cultivation">
+            <Button variant="warm" size="sm">
+              <Sparkles className="h-4 w-4" />
+              <span>Kiếm thêm Xu</span>
+            </Button>
+          </Link>
+        </div>
       </div>
 
       {/* KPI Cards */}
@@ -405,10 +411,10 @@ export default function PurchasesPage() {
               <div key={tx.id} className="flex items-center justify-between gap-4 px-4 py-3.5">
                 <div className="min-w-0">
                   <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
-                    {tx.note || SOURCE_LABELS[tx.source] || tx.source}
+                    {tx.note || getRewardSourceLabel(tx.source)}
                   </p>
                   <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                    {SOURCE_LABELS[tx.source] || tx.source} · {formatRelativeTime(tx.createdAt)}
+                    {getRewardSourceLabel(tx.source)} · {formatRelativeTime(tx.createdAt)}
                   </p>
                 </div>
                 <div className="text-right shrink-0">

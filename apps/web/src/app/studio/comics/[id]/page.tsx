@@ -62,6 +62,29 @@ export default function StudioComicDetailPage() {
   const coverRef = useRef<HTMLInputElement>(null);
   const bannerRef = useRef<HTMLInputElement>(null);
 
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const applyLoadedComic = useCallback((c: ComicDetail, chList: ChapterSummary[], gList: GenreItem[]) => {
+    setComic(c);
+    setTitle(c.title);
+    setAlternativeTitlesText((c.alternativeTitles || []).join(', '));
+    setDescription(c.description || '');
+    setArtistName(c.artistName || '');
+    setOriginalAuthor(c.originalAuthor || '');
+    setReleaseYear(c.releaseYear ? String(c.releaseYear) : '');
+    setTagsText((c.tags || []).join(', '));
+    setBannerPosition(typeof c.bannerPosition === 'number' ? c.bannerPosition : 50);
+    setStatus(c.status);
+    setType(c.type);
+    setContentRating(c.contentRating);
+    setSelectedGenres(c.genres.map((g) => g.id));
+    setChapters(chList);
+    setGenres(gList);
+    const maxNum = chList.reduce((m, x) => Math.max(m, x.number), 0);
+    setChapNumber(String(Math.floor(maxNum) + 1));
+    setLoadError(null);
+  }, []);
+
   const loadData = useCallback(async () => {
     if (!accessToken || !comicId) return;
     setLoading(true);
@@ -71,32 +94,41 @@ export default function StudioComicDetailPage() {
         api.get<{ data: ChapterSummary[] }>(`/comics/${comicId}/chapters/manage`, { token: accessToken }),
         api.get<{ data: GenreItem[] }>('/genres'),
       ]);
-      const c = cRes.data;
-      setComic(c);
-      setTitle(c.title);
-      setAlternativeTitlesText((c.alternativeTitles || []).join(', '));
-      setDescription(c.description || '');
-      setArtistName(c.artistName || '');
-      setOriginalAuthor(c.originalAuthor || '');
-      setReleaseYear(c.releaseYear ? String(c.releaseYear) : '');
-      setTagsText((c.tags || []).join(', '));
-      setBannerPosition(typeof c.bannerPosition === 'number' ? c.bannerPosition : 50);
-      setStatus(c.status);
-      setType(c.type);
-      setContentRating(c.contentRating);
-      setSelectedGenres(c.genres.map((g) => g.id));
-      setChapters(chRes.data || []);
-      setGenres(gRes.data || []);
-      const maxNum = (chRes.data || []).reduce((m, x) => Math.max(m, x.number), 0);
-      setChapNumber(String(Math.floor(maxNum) + 1));
+      applyLoadedComic(cRes.data, chRes.data || [], gRes.data || []);
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Không thể tải thông tin truyện';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
-  }, [accessToken, comicId]);
+  }, [accessToken, comicId, applyLoadedComic, toast]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    if (!accessToken || !comicId) return;
+    let active = true;
+    Promise.all([
+      api.get<{ data: ComicDetail }>(`/comics/id/${comicId}`, { token: accessToken }),
+      api.get<{ data: ChapterSummary[] }>(`/comics/${comicId}/chapters/manage`, { token: accessToken }),
+      api.get<{ data: GenreItem[] }>('/genres'),
+    ])
+      .then(([cRes, chRes, gRes]) => {
+        if (!active) return;
+        applyLoadedComic(cRes.data, chRes.data || [], gRes.data || []);
+      })
+      .catch((err) => {
+        if (!active) return;
+        const msg = err instanceof ApiError ? err.message : 'Không thể tải thông tin truyện';
+        setLoadError(msg);
+        toast.error(msg);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [accessToken, comicId, applyLoadedComic, toast]);
 
   const handleSaveComic = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -230,8 +262,23 @@ export default function StudioComicDetailPage() {
     }
   };
 
-  if (loading || !comic) {
+  if (loading) {
     return <div className="h-64 animate-pulse rounded-2xl bg-[var(--bg-subtle)]" />;
+  }
+
+  if (loadError || !comic) {
+    return (
+      <Card className="py-12 text-center space-y-4">
+        <p className="text-sm font-semibold text-[var(--text-primary)]">
+          {loadError || 'Không tìm thấy bộ truyện này.'}
+        </p>
+        <Link href="/studio/comics">
+          <Button variant="outline" size="sm">
+            Quay lại danh sách truyện
+          </Button>
+        </Link>
+      </Card>
+    );
   }
 
   return (

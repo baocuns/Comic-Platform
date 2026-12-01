@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 
 interface AvatarProps {
   src?: string | null;
@@ -18,11 +18,8 @@ const sizeClasses: Record<NonNullable<AvatarProps['size']>, string> = {
 };
 
 export function Avatar({ src, name, size = 'md', className = '' }: AvatarProps) {
-  const [imgError, setImgError] = useState(false);
-
-  useEffect(() => {
-    setImgError(false);
-  }, [src]);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const imgError = Boolean(src && failedSrc === src);
 
   const initial = (name || '?').trim().charAt(0).toUpperCase();
   return (
@@ -33,7 +30,7 @@ export function Avatar({ src, name, size = 'md', className = '' }: AvatarProps) 
         <img
           src={src}
           alt={name}
-          onError={() => setImgError(true)}
+          onError={() => setFailedSrc(src)}
           className="h-full w-full object-cover"
         />
       ) : (

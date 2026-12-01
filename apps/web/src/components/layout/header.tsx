@@ -18,6 +18,8 @@ import {
   LogOut,
   ShieldCheck,
   Coins,
+  LayoutDashboard,
+  Crown,
 } from 'lucide-react';
 import { useAuthStore } from '@/stores/auth-store';
 import { useSearchStore } from '@/stores/search-store';
@@ -44,8 +46,10 @@ export function Header() {
 
   const [isVisible, setIsVisible] = useState(true);
   const lastScrollY = useRef(0);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [openMenuPath, setOpenMenuPath] = useState<string | null>(null);
+  const [openDrawerPath, setOpenDrawerPath] = useState<string | null>(null);
+  const menuOpen = openMenuPath === pathname;
+  const drawerOpen = openDrawerPath === pathname;
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -61,21 +65,16 @@ export function Header() {
   }, []);
 
   useEffect(() => {
-    setMenuOpen(false);
-    setDrawerOpen(false);
-  }, [pathname]);
-
-  useEffect(() => {
     const onOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
+        setOpenMenuPath(null);
       }
     };
     document.addEventListener('mousedown', onOutside);
     return () => document.removeEventListener('mousedown', onOutside);
   }, []);
 
-  if (pathname?.startsWith('/read/') || pathname?.startsWith('/studio')) {
+  if (pathname?.startsWith('/read/') || pathname?.startsWith('/studio') || pathname?.startsWith('/dashboard')) {
     return null;
   }
 
@@ -91,7 +90,7 @@ export function Header() {
           <div className="flex items-center gap-2 sm:gap-6">
             <button
               type="button"
-              onClick={() => setDrawerOpen(true)}
+              onClick={() => setOpenDrawerPath(pathname)}
               className="flex h-9 w-9 items-center justify-center rounded-xl text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] md:hidden cursor-pointer"
               aria-label="Mở menu"
             >
@@ -164,7 +163,7 @@ export function Header() {
               <div className="relative" ref={menuRef}>
                 <button
                   type="button"
-                  onClick={() => setMenuOpen((o) => !o)}
+                  onClick={() => setOpenMenuPath((prev) => (prev === pathname ? null : pathname))}
                   className="flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 pr-2.5 transition-colors hover:border-[var(--border-strong)] cursor-pointer"
                 >
                   <Avatar src={user.avatarUrl} name={user.displayName} size="sm" className="h-7 w-7" />
@@ -201,9 +200,27 @@ export function Header() {
 
                     <div className="mt-1.5 space-y-0.5">
                       <Link
+                        href="/dashboard"
+                        prefetch={false}
+                        onClick={() => setOpenMenuPath(null)}
+                        className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-semibold text-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)]"
+                      >
+                        <LayoutDashboard className="h-4 w-4" />
+                        <span>Bảng điều khiển & Ví Xu</span>
+                      </Link>
+                      <Link
+                        href="/dashboard/plans"
+                        prefetch={false}
+                        onClick={() => setOpenMenuPath(null)}
+                        className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                      >
+                        <Crown className="h-4 w-4 text-[var(--accent-warm)]" />
+                        <span>Gói Plus · Pro · Ultra</span>
+                      </Link>
+                      <Link
                         href={`/@${user.username}`}
                         prefetch={false}
-                        onClick={() => setMenuOpen(false)}
+                        onClick={() => setOpenMenuPath(null)}
                         className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                       >
                         <UserIcon className="h-4 w-4 text-[var(--text-muted)]" />
@@ -212,7 +229,7 @@ export function Header() {
                       <Link
                         href="/library"
                         prefetch={false}
-                        onClick={() => setMenuOpen(false)}
+                        onClick={() => setOpenMenuPath(null)}
                         className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                       >
                         <Bookmark className="h-4 w-4 text-[var(--text-muted)]" />
@@ -221,7 +238,7 @@ export function Header() {
                       <Link
                         href="/history"
                         prefetch={false}
-                        onClick={() => setMenuOpen(false)}
+                        onClick={() => setOpenMenuPath(null)}
                         className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                       >
                         <History className="h-4 w-4 text-[var(--text-muted)]" />
@@ -230,7 +247,7 @@ export function Header() {
                       <Link
                         href="/purchases"
                         prefetch={false}
-                        onClick={() => setMenuOpen(false)}
+                        onClick={() => setOpenMenuPath(null)}
                         className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                       >
                         <Receipt className="h-4 w-4 text-[var(--text-muted)]" />
@@ -239,7 +256,7 @@ export function Header() {
                       <Link
                         href="/cultivation"
                         prefetch={false}
-                        onClick={() => setMenuOpen(false)}
+                        onClick={() => setOpenMenuPath(null)}
                         className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                       >
                         <Sparkles className="h-4 w-4 text-[var(--accent-primary)]" />
@@ -250,7 +267,7 @@ export function Header() {
                         <Link
                           href="/studio"
                           prefetch={false}
-                          onClick={() => setMenuOpen(false)}
+                          onClick={() => setOpenMenuPath(null)}
                           className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-semibold text-[var(--accent-warm)] hover:bg-[var(--accent-warm-soft)]"
                         >
                           <PenTool className="h-4 w-4" />
@@ -262,7 +279,7 @@ export function Header() {
                         <Link
                           href="/studio/moderation"
                           prefetch={false}
-                          onClick={() => setMenuOpen(false)}
+                          onClick={() => setOpenMenuPath(null)}
                           className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-semibold text-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)]"
                         >
                           <ShieldCheck className="h-4 w-4" />
@@ -275,7 +292,7 @@ export function Header() {
                       <button
                         type="button"
                         onClick={async () => {
-                          setMenuOpen(false);
+                          setOpenMenuPath(null);
                           await logout();
                           router.push('/');
                         }}
@@ -310,7 +327,7 @@ export function Header() {
         </nav>
       </header>
 
-      <MobileDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)} />
+      <MobileDrawer open={drawerOpen} onClose={() => setOpenDrawerPath(null)} />
     </>
   );
 }

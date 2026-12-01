@@ -1,12 +1,15 @@
 import {
   ApprovalStatus,
   AuthorApplicationStatus,
+  BillingCycle,
   ComicStatus,
   ComicType,
   ContentRating,
+  DepositOrderStatus,
   ModerationTargetType,
   NewsCategory,
   NotificationType,
+  PayoutMethod,
   QuestAction,
   QuestType,
   ReadingListStatus,
@@ -14,9 +17,19 @@ import {
   ReportResolutionAction,
   ReportStatus,
   ReportTargetType,
+  SubscriptionRolloutMode,
+  SubscriptionStatus,
+  SubscriptionTier,
   UserRole,
+  WithdrawalStatus,
 } from './enums';
 import { CultivationInfo } from './cultivation';
+import type {
+  DepositPackageDefinition,
+  SubscriptionEntitlements,
+  SubscriptionPlanDefinition,
+  SystemSubscriptionFlags,
+} from './subscriptions';
 
 export interface PaginationMeta {
   page: number;
@@ -73,6 +86,9 @@ export interface UserProfile {
   isTrusted: boolean;
   isBanned: boolean;
   coins: number;
+  withdrawableCoins?: number;
+  escrowedCoins?: number;
+  subscriptionTier?: SubscriptionTier;
   experience: number;
   totalExperience: number;
   level: number;
@@ -528,3 +544,148 @@ export interface AuthorApplicationItem {
     displayName: string;
   } | null;
 }
+
+// ═══════════════════════════════
+//  WALLET, BILLING & SUBSCRIPTIONS
+// ═══════════════════════════════
+
+export interface DepositOrderItem {
+  id: string;
+  packageCode: string;
+  packageLabel: string;
+  amountVnd: number;
+  baseCoins: number;
+  bonusCoins: number;
+  totalCoins: number;
+  paymentMethod: string;
+  provider: string;
+  status: DepositOrderStatus;
+  providerRef: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface PayoutAccountItem {
+  id: string;
+  method: PayoutMethod;
+  providerName: string;
+  accountNumberMasked: string;
+  accountHolder: string;
+  isDefault: boolean;
+  createdAt: string;
+}
+
+export interface WithdrawalRequestItem {
+  id: string;
+  payoutAccount: Pick<PayoutAccountItem, 'id' | 'method' | 'providerName' | 'accountNumberMasked' | 'accountHolder'>;
+  grossCoins: number;
+  feePercent: number;
+  feeCoins: number;
+  netCoins: number;
+  netVnd: number;
+  status: WithdrawalStatus;
+  reviewNote: string | null;
+  providerRef: string | null;
+  createdAt: string;
+  processedAt: string | null;
+}
+
+export interface AdminWithdrawalItem extends WithdrawalRequestItem {
+  user: {
+    id: string;
+    username: string;
+    displayName: string;
+    email: string;
+    role: UserRole;
+  };
+}
+
+export interface WalletOverviewResponse {
+  spendableCoins: number;
+  withdrawableCoins: number;
+  escrowedCoins: number;
+  totalDepositedCoins: number;
+  totalSpentCoins: number;
+  totalEarnedRevenueCoins: number;
+  totalWithdrawnVnd: number;
+  monthlySpentCoins: number;
+  monthlyEarnedCoins: number;
+  canWithdraw: boolean;
+  withdrawalsThisMonth: number;
+  flags: SystemSubscriptionFlags;
+  entitlements: SubscriptionEntitlements;
+  depositPackages: DepositPackageDefinition[];
+  recentDeposits: DepositOrderItem[];
+  recentWithdrawals: WithdrawalRequestItem[];
+  payoutAccounts: PayoutAccountItem[];
+}
+
+export interface MonthlyCashflowPoint {
+  monthKey: string; // YYYY-MM
+  label: string;    // e.g. T07, T08...
+  inflowCoins: number;
+  outflowCoins: number;
+  earnedRevenueCoins: number;
+}
+
+export interface SpendingCategoryPoint {
+  source: string;
+  label: string;
+  coins: number;
+  count: number;
+}
+
+export interface BillingAnalyticsResponse {
+  spendableCoins: number;
+  withdrawableCoins: number;
+  escrowedCoins: number;
+  totalInflowCoins: number;
+  totalOutflowCoins: number;
+  totalUnlockedChapters: number;
+  monthlySeries: MonthlyCashflowPoint[];
+  spendingByCategory: SpendingCategoryPoint[];
+}
+
+export interface UserSubscriptionRecord {
+  id: string;
+  tier: SubscriptionTier;
+  billingCycle: BillingCycle;
+  status: SubscriptionStatus;
+  provider: string;
+  priceVnd: number;
+  currentPeriodStart: string;
+  currentPeriodEnd: string;
+  cancelAtPeriodEnd: boolean;
+  freeVipPassesRemaining: number;
+  streakShieldsRemaining: number;
+  createdAt: string;
+}
+
+export interface SubscriptionCatalogResponse {
+  flags: SystemSubscriptionFlags;
+  plans: SubscriptionPlanDefinition[];
+  currentSubscription: UserSubscriptionRecord | null;
+  effectiveEntitlements: SubscriptionEntitlements;
+  onWaitlist: boolean;
+  waitlistCount?: number;
+}
+
+export interface AdminSubscriptionOverviewResponse {
+  flags: SystemSubscriptionFlags;
+  stats: {
+    totalSubscribers: number;
+    activeByTier: Record<SubscriptionTier, number>;
+    waitlistCount: number;
+    pendingWithdrawalsCount: number;
+    pendingWithdrawalsCoins: number;
+  };
+  subscribers: Array<{
+    userId: string;
+    username: string;
+    displayName: string;
+    email: string;
+    role: UserRole;
+    subscription: UserSubscriptionRecord;
+  }>;
+}
+

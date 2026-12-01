@@ -95,7 +95,15 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     return entry.value;
   }
 
+  private ensureMemorySweep() {
+    if (!this.sweepTimer) {
+      this.sweepTimer = setInterval(() => this.sweepExpiredMemory(), MEMORY_SWEEP_MS);
+      this.sweepTimer.unref?.();
+    }
+  }
+
   private setMemory(key: string, serialized: string, ttlSeconds?: number, preserveExpiry = false) {
+    this.ensureMemorySweep();
     const existing = this.memoryStore.get(key);
     const now = Date.now();
     let expiresAt: number | null = ttlSeconds ? now + ttlSeconds * 1000 : null;
@@ -132,11 +140,13 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     try {
       if (this.upstash) {
         const val = await this.upstash.get<unknown>(key);
-        return this.parseValue<T>(val);
+        if (val !== null && val !== undefined) return this.parseValue<T>(val);
+        return this.parseValue<T>(this.getMemory(key));
       }
       if (this.ioredis && this.ioredis.status === 'ready') {
         const val = await this.ioredis.get(key);
-        return this.parseValue<T>(val);
+        if (val !== null && val !== undefined) return this.parseValue<T>(val);
+        return this.parseValue<T>(this.getMemory(key));
       }
     } catch (err: unknown) {
       this.logger.warn(`Redis GET(${key}) fallback: ${(err as Error).message}`);
@@ -165,12 +175,10 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
         return;
       }
     } catch (err: unknown) {
-      this.logger.warn(`Redis SET(${key}) error: ${(err as Error).message}`);
+      this.logger.warn(`Redis SET(${key}) error, falling back to memory store: ${(err as Error).message}`);
     }
 
-    if (!this.hasExternalRedis) {
-      this.setMemory(key, payload, ttlSeconds);
-    }
+    this.setMemory(key, payload, ttlSeconds);
   }
 
   async del(...keys: string[]): Promise<void> {
@@ -191,6 +199,7 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   }
 
   async exists(key: string): Promise<boolean> {
+    if (this.getMemory(key) !== null) return true;
     try {
       if (this.upstash) {
         return (await this.upstash.exists(key)) === 1;
@@ -201,7 +210,7 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     } catch (err: unknown) {
       this.logger.warn(`Redis EXISTS(${key}) error: ${(err as Error).message}`);
     }
-    return this.getMemory(key) !== null;
+    return false;
   }
 
   async incr(key: string, ttlSeconds?: number): Promise<number> {

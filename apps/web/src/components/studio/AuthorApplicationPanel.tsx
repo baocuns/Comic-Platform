@@ -26,7 +26,8 @@ export function AuthorApplicationPanel() {
   const { toast } = useToast();
 
   const [application, setApplication] = useState<AuthorApplicationItem | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadedToken, setLoadedToken] = useState<string | null>(null);
+  const loading = Boolean(accessToken && loadedToken !== accessToken);
   const [submitting, setSubmitting] = useState(false);
   const [checking, setChecking] = useState(false);
 
@@ -39,41 +40,65 @@ export function AuthorApplicationPanel() {
   const [sampleWorkLink, setSampleWorkLink] = useState('');
   const [formError, setFormError] = useState('');
 
-  const loadApplication = useCallback(async () => {
-    if (!accessToken) {
-      setLoading(false);
-      return;
-    }
-    try {
-      const res = await api.get<{ data: AuthorApplicationItem | null }>(
-        '/users/me/author-application',
-        { token: accessToken },
-      );
-      const data = res.data || null;
+  const userDisplayName = user?.displayName;
+  const userRole = user?.role;
+
+  const applyApplication = useCallback(
+    (data: AuthorApplicationItem | null) => {
       setApplication(data);
       if (
         data?.status === AuthorApplicationStatus.REJECTED ||
-        (data?.status === AuthorApplicationStatus.APPROVED && user?.role === 'READER')
+        (data?.status === AuthorApplicationStatus.APPROVED && userRole === 'READER')
       ) {
-        setPenName(data.penName || user?.displayName || '');
+        setPenName(data.penName || userDisplayName || '');
         setBio(data.bio || '');
         setExperience(data.experience || '');
         setSampleWorkTitle(data.sampleWorkTitle || '');
         setPortfolioUrl(data.portfolioUrl || '');
         setSampleWorkLink(data.sampleWorkLink || '');
-      } else if (!data && user?.displayName) {
-        setPenName((prev) => prev || user.displayName);
+      } else if (!data && userDisplayName) {
+        setPenName((prev) => prev || userDisplayName);
       }
+    },
+    [userDisplayName, userRole],
+  );
+
+  const loadApplication = useCallback(async () => {
+    if (!accessToken) return;
+    try {
+      const res = await api.get<{ data: AuthorApplicationItem | null }>(
+        '/users/me/author-application',
+        { token: accessToken },
+      );
+      applyApplication(res.data || null);
     } catch {
       // Ignore fetch errors
     } finally {
-      setLoading(false);
+      setLoadedToken(accessToken);
     }
-  }, [accessToken, user?.displayName]);
+  }, [accessToken, applyApplication]);
 
   useEffect(() => {
-    loadApplication();
-  }, [loadApplication]);
+    if (!accessToken) return;
+    let active = true;
+    api
+      .get<{ data: AuthorApplicationItem | null }>('/users/me/author-application', {
+        token: accessToken,
+      })
+      .then((res) => {
+        if (!active) return;
+        applyApplication(res.data || null);
+      })
+      .catch(() => {
+        // Ignore fetch errors
+      })
+      .finally(() => {
+        if (active) setLoadedToken(accessToken);
+      });
+    return () => {
+      active = false;
+    };
+  }, [accessToken, applyApplication]);
 
   const handleRefreshStatus = async () => {
     setChecking(true);

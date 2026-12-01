@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { Trophy, Eye, Star, Bookmark, Sparkles } from 'lucide-react';
 import type { ComicSummary } from 'shared';
 import { ComicType } from 'shared';
@@ -19,36 +19,33 @@ interface RankedComic extends ComicSummary {
 const VALID_PERIODS = ['day', 'week', 'month', 'all'] as const;
 const VALID_METRICS = ['views', 'rating', 'bookmarks', 'newest'] as const;
 
-export default function RankingsPage() {
+function RankingsContent() {
   const router = useRouter();
-  const [period, setPeriod] = useState<'day' | 'week' | 'month' | 'all'>('week');
-  const [metric, setMetric] = useState<'views' | 'rating' | 'bookmarks' | 'newest'>('views');
-  const [typeFilter, setTypeFilter] = useState<string>('');
-  const [urlReady, setUrlReady] = useState(false);
+  const searchParams = useSearchParams();
+  const [period, setPeriod] = useState<'day' | 'week' | 'month' | 'all'>(() => {
+    const p = searchParams.get('period');
+    return p && (VALID_PERIODS as readonly string[]).includes(p)
+      ? (p as (typeof VALID_PERIODS)[number])
+      : 'week';
+  });
+  const [metric, setMetric] = useState<'views' | 'rating' | 'bookmarks' | 'newest'>(() => {
+    const m = searchParams.get('metric');
+    return m && (VALID_METRICS as readonly string[]).includes(m)
+      ? (m as (typeof VALID_METRICS)[number])
+      : 'views';
+  });
+  const [typeFilter, setTypeFilter] = useState<string>(() => {
+    const t = searchParams.get('type');
+    return t && (Object.values(ComicType) as string[]).includes(t) ? t : '';
+  });
   const [items, setItems] = useState<RankedComic[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+
+  const fetchKey = `${period}:${metric}:${typeFilter}`;
+  const loading = loadedKey !== fetchKey;
 
   useEffect(() => {
-    const sp = new URLSearchParams(window.location.search);
-    const p = sp.get('period');
-    const m = sp.get('metric');
-    const t = sp.get('type');
-    if (p && (VALID_PERIODS as readonly string[]).includes(p)) {
-      setPeriod(p as (typeof VALID_PERIODS)[number]);
-    }
-    if (m && (VALID_METRICS as readonly string[]).includes(m)) {
-      setMetric(m as (typeof VALID_METRICS)[number]);
-    }
-    if (t && (Object.values(ComicType) as string[]).includes(t)) {
-      setTypeFilter(t);
-    }
-    setUrlReady(true);
-  }, []);
-
-  useEffect(() => {
-    if (!urlReady) return;
     const controller = new AbortController();
-    setLoading(true);
     const params = new URLSearchParams({ period, metric, limit: '20' });
     if (typeFilter) params.set('type', typeFilter);
 
@@ -70,11 +67,11 @@ export default function RankingsPage() {
         if (!controller.signal.aborted) setItems([]);
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) setLoadedKey(fetchKey);
       });
 
     return () => controller.abort();
-  }, [period, metric, typeFilter, urlReady, router]);
+  }, [period, metric, typeFilter, fetchKey, router]);
 
   const top3 = items.slice(0, 3);
   const rest = items.slice(3);
@@ -253,5 +250,23 @@ export default function RankingsPage() {
         </>
       )}
     </div>
+  );
+}
+
+export default function RankingsPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+            {[1, 2, 3].map((n) => (
+              <Skeleton key={n} className="h-60 rounded-2xl" />
+            ))}
+          </div>
+        </div>
+      }
+    >
+      <RankingsContent />
+    </Suspense>
   );
 }

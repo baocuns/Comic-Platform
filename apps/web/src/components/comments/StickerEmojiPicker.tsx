@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Sticker as StickerIcon,
@@ -40,42 +40,38 @@ export function StickerEmojiPicker({
   const [selectedStickerCat, setSelectedStickerCat] = useState<string>(STICKER_CATEGORIES[0].id);
   const [stickerSearch, setStickerSearch] = useState('');
   const [emojiSearch, setEmojiSearch] = useState('');
-  const [recentStickers, setRecentStickers] = useState<Sticker[]>([]);
-  const [isMobile, setIsMobile] = useState(false);
+  const [recentStickers, setRecentStickers] = useState<Sticker[]>(() => {
+    if (typeof window === 'undefined') return [];
+    try {
+      const saved = localStorage.getItem(RECENT_STICKERS_KEY);
+      if (!saved) return [];
+      const parsed = JSON.parse(saved);
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .map((item) => {
+          const safeUrl = item && typeof item.url === 'string' ? isAllowedStickerUrl(item.url) : null;
+          return safeUrl ? { ...item, url: safeUrl } : null;
+        })
+        .filter((item): item is Sticker => Boolean(item))
+        .slice(0, MAX_RECENT_STICKERS);
+    } catch {
+      return [];
+    }
+  });
+
+  const isMobile = useSyncExternalStore(
+    (callback) => {
+      if (typeof window === 'undefined') return () => {};
+      const mq = window.matchMedia('(max-width: 639px)');
+      mq.addEventListener('change', callback);
+      return () => mq.removeEventListener('change', callback);
+    },
+    () => (typeof window !== 'undefined' ? window.matchMedia('(max-width: 639px)').matches : false),
+    () => false,
+  );
 
   const popoverRef = useRef<HTMLDivElement>(null);
   const stickerNavRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const mq = window.matchMedia('(max-width: 639px)');
-    const sync = () => setIsMobile(mq.matches);
-    sync();
-    mq.addEventListener('change', sync);
-    return () => mq.removeEventListener('change', sync);
-  }, []);
-
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem(RECENT_STICKERS_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          setRecentStickers(
-            parsed
-              .map((item) => {
-                const safeUrl = item && typeof item.url === 'string' ? isAllowedStickerUrl(item.url) : null;
-                return safeUrl ? { ...item, url: safeUrl } : null;
-              })
-              .filter((item): item is Sticker => Boolean(item))
-              .slice(0, MAX_RECENT_STICKERS),
-          );
-        }
-      }
-    } catch {
-      // Ignore malformed local storage
-    }
-  }, []);
 
   useEffect(() => {
     if (!isMobile || typeof document === 'undefined') return;

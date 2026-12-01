@@ -141,10 +141,32 @@ export default function ChapterEditorPage() {
   }, [accessToken, chapterId, toast]);
 
   useEffect(() => {
+    if (!accessToken || !chapterId) return;
     const controller = new AbortController();
-    loadChapter(controller.signal);
+    api
+      .get<{ data: ChapterDetail }>(`/chapters/${chapterId}/manage`, {
+        token: accessToken,
+        signal: controller.signal,
+      })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setChapter(res.data);
+        setPages(res.data.pages || []);
+        setTitle(res.data.title || '');
+        setIsPremium(res.data.isPremium);
+        setPriceCoins(String(res.data.priceCoins || 15));
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          toast.error(err instanceof ApiError ? err.message : 'Không thể tải thông tin chương');
+          setChapter(null);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
     return () => controller.abort();
-  }, [loadChapter]);
+  }, [accessToken, chapterId, toast]);
 
   const handleUploadFiles = async (fileList: FileList | null, append: boolean) => {
     if (!fileList || fileList.length === 0 || !accessToken) return;

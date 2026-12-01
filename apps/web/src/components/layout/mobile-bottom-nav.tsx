@@ -14,7 +14,7 @@ const ITEMS = [
 
 export function MobileBottomNav() {
   const pathname = usePathname();
-  if (pathname?.startsWith('/read/') || pathname?.startsWith('/studio')) {
+  if (pathname?.startsWith('/read/') || pathname?.startsWith('/studio') || pathname?.startsWith('/dashboard')) {
     return null;
   }
 

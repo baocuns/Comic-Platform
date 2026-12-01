@@ -80,7 +80,7 @@ export default function UserProfilePage() {
   const { toast } = useToast();
 
   const [data, setData] = useState<ProfileResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [showEdit, setShowEdit] = useState(false);
   const [cropSrc, setCropSrc] = useState<string | null>(null);
   const [followListModal, setFollowListModal] = useState<'followers' | 'following' | null>(null);
@@ -88,9 +88,11 @@ export default function UserProfilePage() {
   const [showReportUser, setShowReportUser] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement>(null);
 
+  const fetchKey = isHydrated && username ? `${username}:${accessToken || 'guest'}` : null;
+  const loading = !fetchKey || loadedKey !== fetchKey;
+
   const loadProfile = useCallback(async (signal?: AbortSignal) => {
     if (!username) return;
-    setLoading(true);
     try {
       const res = await api.get<{ data: ProfileResponse }>(`/users/${encodeURIComponent(username)}`, {
         token: accessToken,
@@ -100,16 +102,29 @@ export default function UserProfilePage() {
     } catch {
       if (!signal?.aborted) setData(null);
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (!signal?.aborted && fetchKey) setLoadedKey(fetchKey);
     }
-  }, [username, accessToken]);
+  }, [username, accessToken, fetchKey]);
 
   useEffect(() => {
-    if (!isHydrated) return;
+    if (!isHydrated || !username || !fetchKey) return;
     const controller = new AbortController();
-    loadProfile(controller.signal);
+    api
+      .get<{ data: ProfileResponse }>(`/users/${encodeURIComponent(username)}`, {
+        token: accessToken,
+        signal: controller.signal,
+      })
+      .then((res) => {
+        if (!controller.signal.aborted) setData(res.data);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setData(null);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadedKey(fetchKey);
+      });
     return () => controller.abort();
-  }, [isHydrated, loadProfile]);
+  }, [isHydrated, username, accessToken, fetchKey]);
 
   const handleToggleFollow = async () => {
     if (!data || !accessToken) {

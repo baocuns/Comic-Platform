@@ -142,6 +142,46 @@ enum AuthorApplicationStatus {
   REJECTED
 }
 
+enum SubscriptionTier {
+  FREE
+  PLUS
+  PRO
+  ULTRA
+}
+
+enum BillingCycle {
+  MONTHLY
+  ANNUAL
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+  EXPIRED
+}
+
+enum DepositOrderStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  EXPIRED
+}
+
+enum WithdrawalStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  REJECTED
+  CANCELLED
+}
+
+enum PayoutMethod {
+  BANK_TRANSFER
+  E_WALLET
+}
+
 // ═══════════════════════════════
 //  USER & AUTHENTICATION
 // ═══════════════════════════════
@@ -172,6 +212,8 @@ model User {
 
   // Cultivation & Gamification
   coins             Int       @default(30)
+  withdrawableCoins Int       @default(0) @map("withdrawable_coins")
+  escrowedCoins     Int       @default(0) @map("escrowed_coins")
   experience        Int       @default(0)
   totalExperience   Int       @default(0) @map("total_experience")
   level             Int       @default(1)
@@ -188,29 +230,34 @@ model User {
   deletedAt   DateTime? @map("deleted_at")
 
   // Relations
-  refreshSessions    RefreshSession[]
-  comics             Comic[]
-  bookmarks          Bookmark[]
-  readingHistory     ReadingHistory[]
-  chapterUnlocks     ChapterUnlock[]
-  comments           Comment[]
-  commentLikes       CommentLike[]
-  ratings            Rating[]
-  ratingHelpfuls     RatingHelpful[]
-  followers          Follow[]            @relation("following")
-  following          Follow[]            @relation("follower")
-  notifications      Notification[]      @relation("notificationRecipient")
-  actedNotifications Notification[]      @relation("notificationActor")
-  questProgress      UserQuestProgress[]
-  rewardTransactions RewardTransaction[]
-  newsArticles       NewsArticle[]
-  newsComments       NewsComment[]
-  newsLikes          NewsLike[]
+  refreshSessions      RefreshSession[]
+  comics               Comic[]
+  bookmarks            Bookmark[]
+  readingHistory       ReadingHistory[]
+  chapterUnlocks       ChapterUnlock[]
+  comments             Comment[]
+  commentLikes         CommentLike[]
+  ratings              Rating[]
+  ratingHelpfuls       RatingHelpful[]
+  followers            Follow[]              @relation("following")
+  following            Follow[]              @relation("follower")
+  notifications        Notification[]        @relation("notificationRecipient")
+  actedNotifications   Notification[]        @relation("notificationActor")
+  questProgress        UserQuestProgress[]
+  rewardTransactions   RewardTransaction[]
+  newsArticles         NewsArticle[]
+  newsComments         NewsComment[]
+  newsLikes            NewsLike[]
   moderationLogs       ModerationLog[]
-  reports              Report[]            @relation("reporter")
-  resolvedReports      Report[]            @relation("resolver")
-  authorApplications   AuthorApplication[] @relation("authorApplicant")
-  reviewedApplications AuthorApplication[] @relation("authorReviewer")
+  reports              Report[]              @relation("reporter")
+  resolvedReports      Report[]              @relation("resolver")
+  authorApplications   AuthorApplication[]   @relation("authorApplicant")
+  reviewedApplications AuthorApplication[]   @relation("authorReviewer")
+  subscriptions        UserSubscription[]
+  depositOrders        DepositOrder[]
+  payoutAccounts       PayoutAccount[]
+  withdrawalRequests   WithdrawalRequest[]   @relation("withdrawalRequester")
+  reviewedWithdrawals  WithdrawalRequest[]   @relation("withdrawalReviewer")
 
   @@index([email])
   @@index([username])
@@ -594,20 +641,22 @@ model UserQuestProgress {
 }
 
 model RewardTransaction {
-  id           String   @id @default(uuid()) @db.Uuid
-  userId       String   @map("user_id") @db.Uuid
-  currency     String   @db.VarChar(10)
-  amount       Int
-  source       String   @db.VarChar(50)
-  sourceId     String?  @map("source_id") @db.VarChar(255)
-  balanceAfter Int      @map("balance_after")
-  note         String?
-  createdAt    DateTime @default(now()) @map("created_at")
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  currency       String   @db.VarChar(10)
+  amount         Int
+  source         String   @db.VarChar(50)
+  sourceId       String?  @map("source_id") @db.VarChar(255)
+  idempotencyKey String?  @unique @map("idempotency_key") @db.VarChar(180)
+  balanceAfter   Int      @map("balance_after")
+  note           String?
+  createdAt      DateTime @default(now()) @map("created_at")
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, createdAt(sort: Desc)])
   @@index([userId, source, sourceId])
+  @@index([userId, source, createdAt(sort: Desc)])
   @@map("reward_transactions")
 }
 
@@ -758,3 +807,123 @@ model AuthorApplication {
   @@index([status, createdAt(sort: Desc)])
   @@map("author_applications")
 }
+
+// ═══════════════════════════════
+//  WALLET, BILLING & SUBSCRIPTIONS
+// ═══════════════════════════════
+
+model SystemFeatureFlag {
+  key         String   @id @db.VarChar(100)
+  value       Json     @db.JsonB
+  description String?
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("system_feature_flags")
+}
+
+model SubscriptionPlan {
+  tier            SubscriptionTier @id
+  name            String           @db.VarChar(80)
+  monthlyPriceVnd Int              @map("monthly_price_vnd")
+  annualPriceVnd  Int              @map("annual_price_vnd")
+  entitlements    Json             @db.JsonB
+  isActive        Boolean          @default(true) @map("is_active")
+  displayOrder    Int              @default(0) @map("display_order")
+  updatedAt       DateTime         @updatedAt @map("updated_at")
+
+  @@map("subscription_plans")
+}
+
+model UserSubscription {
+  id                     String             @id @default(uuid()) @db.Uuid
+  userId                 String             @map("user_id") @db.Uuid
+  tier                   SubscriptionTier
+  billingCycle           BillingCycle       @default(MONTHLY) @map("billing_cycle")
+  status                 SubscriptionStatus @default(ACTIVE)
+  provider               String             @default("SANDBOX") @db.VarChar(40)
+  providerSubscriptionId String?            @map("provider_subscription_id") @db.VarChar(180)
+  priceVnd               Int                @default(0) @map("price_vnd")
+  currentPeriodStart     DateTime           @map("current_period_start")
+  currentPeriodEnd       DateTime           @map("current_period_end")
+  cancelAtPeriodEnd      Boolean            @default(false) @map("cancel_at_period_end")
+  freeVipPassesRemaining Int                @default(0) @map("free_vip_passes_remaining")
+  streakShieldsRemaining Int                @default(0) @map("streak_shields_remaining")
+  lastStipendCycleKey    String?            @map("last_stipend_cycle_key") @db.VarChar(60)
+  createdAt              DateTime           @default(now()) @map("created_at")
+  updatedAt              DateTime           @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status, currentPeriodEnd(sort: Desc)])
+  @@map("user_subscriptions")
+}
+
+model DepositOrder {
+  id             String             @id @default(uuid()) @db.Uuid
+  userId         String             @map("user_id") @db.Uuid
+  packageCode    String             @map("package_code") @db.VarChar(50)
+  amountVnd      Int                @map("amount_vnd")
+  baseCoins      Int                @map("base_coins")
+  bonusCoins     Int                @default(0) @map("bonus_coins")
+  paymentMethod  String             @default("VIETQR") @map("payment_method") @db.VarChar(40)
+  provider       String             @default("SANDBOX") @db.VarChar(40)
+  providerRef    String?            @map("provider_ref") @db.VarChar(180)
+  idempotencyKey String?            @unique @map("idempotency_key") @db.VarChar(180)
+  status         DepositOrderStatus @default(PENDING)
+  completedAt    DateTime?          @map("completed_at")
+  createdAt      DateTime           @default(now()) @map("created_at")
+  updatedAt      DateTime           @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@map("deposit_orders")
+}
+
+model PayoutAccount {
+  id                  String       @id @default(uuid()) @db.Uuid
+  userId              String       @map("user_id") @db.Uuid
+  method              PayoutMethod @default(BANK_TRANSFER)
+  providerName        String       @map("provider_name") @db.VarChar(100)
+  accountNumber       String       @map("account_number") @db.VarChar(60)
+  accountNumberMasked String       @map("account_number_masked") @db.VarChar(60)
+  accountHolder       String       @map("account_holder") @db.VarChar(120)
+  isDefault           Boolean      @default(false) @map("is_default")
+  deletedAt           DateTime?    @map("deleted_at")
+  createdAt           DateTime     @default(now()) @map("created_at")
+
+  user        User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  withdrawals WithdrawalRequest[]
+
+  @@index([userId, deletedAt])
+  @@map("payout_accounts")
+}
+
+model WithdrawalRequest {
+  id              String           @id @default(uuid()) @db.Uuid
+  userId          String           @map("user_id") @db.Uuid
+  payoutAccountId String           @map("payout_account_id") @db.Uuid
+  grossCoins      Int              @map("gross_coins")
+  feePercent      Int              @map("fee_percent")
+  feeCoins        Int              @map("fee_coins")
+  netCoins        Int              @map("net_coins")
+  netVnd          Int              @map("net_vnd")
+  status          WithdrawalStatus @default(PENDING)
+  idempotencyKey  String?          @unique @map("idempotency_key") @db.VarChar(180)
+  reviewedBy      String?          @map("reviewed_by") @db.Uuid
+  reviewNote      String?          @map("review_note")
+  providerRef     String?          @map("provider_ref") @db.VarChar(180)
+  processedAt     DateTime?        @map("processed_at")
+  createdAt       DateTime         @default(now()) @map("created_at")
+  updatedAt       DateTime         @updatedAt @map("updated_at")
+
+  user          User          @relation("withdrawalRequester", fields: [userId], references: [id], onDelete: Cascade)
+  reviewer      User?         @relation("withdrawalReviewer", fields: [reviewedBy], references: [id])
+  payoutAccount PayoutAccount @relation(fields: [payoutAccountId], references: [id])
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@map("withdrawal_requests")
+}
+

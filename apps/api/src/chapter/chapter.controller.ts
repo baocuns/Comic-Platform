@@ -11,6 +11,7 @@ import {
   ParseUUIDPipe,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { UserRole } from '@prisma/client';
 import { Request } from 'express';
 import { ChapterService } from './chapter.service';
@@ -90,6 +91,7 @@ export class ChapterController {
   }
 
   @ApiBearerAuth()
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @Post('chapters/:id/unlock')
   unlock(
     @Param('id', new ParseUUIDPipe()) id: string,

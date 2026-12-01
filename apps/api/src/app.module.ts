@@ -24,6 +24,8 @@ import { RatingModule } from './rating/rating.module';
 import { NewsModule } from './news/news.module';
 import { ReportModule } from './report/report.module';
 import { AdminModule } from './admin/admin.module';
+import { SubscriptionModule } from './subscription/subscription.module';
+import { WalletModule } from './wallet/wallet.module';
 
 @Module({
   imports: [
@@ -43,6 +45,8 @@ import { AdminModule } from './admin/admin.module';
     AuthModule,
     NotificationModule,
     GamificationModule,
+    SubscriptionModule,
+    WalletModule,
     GenreModule,
     UserModule,
     UploadModule,

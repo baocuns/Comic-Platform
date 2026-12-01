@@ -6,7 +6,7 @@ import { BookOpen, Sparkles, PenTool } from 'lucide-react';
 
 export function Footer() {
   const pathname = usePathname();
-  if (pathname?.startsWith('/read/') || pathname?.startsWith('/studio')) {
+  if (pathname?.startsWith('/read/') || pathname?.startsWith('/studio') || pathname?.startsWith('/dashboard')) {
     return null;
   }
 
@@ -43,6 +43,8 @@ export function Footer() {
               Hệ sinh thái
             </h4>
             <ul className="space-y-2 text-sm text-[var(--text-secondary)]">
+              <li><Link href="/dashboard" prefetch={false} className="hover:text-[var(--accent-primary)]">Bảng điều khiển & Ví Xu</Link></li>
+              <li><Link href="/dashboard/plans" prefetch={false} className="hover:text-[var(--accent-primary)]">Gói OWOC Plus · Pro · Ultra</Link></li>
               <li><Link href="/cultivation" prefetch={false} className="hover:text-[var(--accent-primary)]">Tàng Kinh Các (Tu Luyện)</Link></li>
               <li><Link href="/studio" prefetch={false} className="inline-flex items-center gap-1 hover:text-[var(--accent-warm)]"><PenTool className="h-3.5 w-3.5" />Author Studio</Link></li>
               <li><Link href="/notifications" prefetch={false} className="hover:text-[var(--accent-primary)]">Trung tâm Thông báo</Link></li>

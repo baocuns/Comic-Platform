@@ -17,7 +17,10 @@ export default function NewsPage() {
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [page, setPage] = useState(1);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+
+  const fetchKey = `${page}:${category}:${debouncedSearch}`;
+  const loading = loadedKey !== fetchKey;
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -28,7 +31,6 @@ export default function NewsPage() {
 
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true);
     const params = new URLSearchParams({ page: String(page), limit: '12' });
     if (category) params.set('category', category);
     if (debouncedSearch) params.set('search', debouncedSearch);
@@ -50,11 +52,11 @@ export default function NewsPage() {
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) setLoadedKey(fetchKey);
       });
 
     return () => controller.abort();
-  }, [page, category, debouncedSearch]);
+  }, [page, category, debouncedSearch, fetchKey]);
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 space-y-6">

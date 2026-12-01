@@ -58,8 +58,10 @@ export function GoogleSignInButton({
 
   const onSuccessRef = useRef(onSuccess);
   const onErrorRef = useRef(onError);
-  onSuccessRef.current = onSuccess;
-  onErrorRef.current = onError;
+  useEffect(() => {
+    onSuccessRef.current = onSuccess;
+    onErrorRef.current = onError;
+  }, [onSuccess, onError]);
 
   const renderGoogleButton = useCallback(() => {
     if (!clientId || !containerRef.current || !buttonRef.current) return;
@@ -112,8 +114,12 @@ export function GoogleSignInButton({
   }, [clientId, mode, theme, toast]);
 
   useEffect(() => {
-    renderGoogleButton();
-    if (!containerRef.current || typeof ResizeObserver === 'undefined') return;
+    const frameId = window.requestAnimationFrame(() => {
+      renderGoogleButton();
+    });
+    if (!containerRef.current || typeof ResizeObserver === 'undefined') {
+      return () => window.cancelAnimationFrame(frameId);
+    }
     const observer = new ResizeObserver(() => {
       if (!containerRef.current || !getGoogleAccountsId()) return;
       const nextWidth = Math.min(Math.max(containerRef.current.clientWidth || 320, 240), 400);
@@ -122,7 +128,10 @@ export function GoogleSignInButton({
       }
     });
     observer.observe(containerRef.current);
-    return () => observer.disconnect();
+    return () => {
+      window.cancelAnimationFrame(frameId);
+      observer.disconnect();
+    };
   }, [renderGoogleButton]);
 
   if (!clientId) {

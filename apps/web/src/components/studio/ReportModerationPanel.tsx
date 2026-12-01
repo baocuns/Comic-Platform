@@ -209,10 +209,11 @@ export function ReportModerationPanel({
 
   const [reports, setReports] = useState<ReportItem[]>([]);
   const [meta, setMeta] = useState<ReportListMeta | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<ReportStatus | 'ALL'>(ReportStatus.PENDING);
   const [typeFilter, setTypeFilter] = useState<ReportTargetType | 'ALL'>('ALL');
+  const [reloadTick, setReloadTick] = useState(0);
 
   const [activeReport, setActiveReport] = useState<ReportItem | null>(null);
   const [mode, setMode] = useState<'RESOLVED' | 'DISMISSED'>('RESOLVED');
@@ -227,38 +228,53 @@ export function ReportModerationPanel({
 
   const [previewChapterReport, setPreviewChapterReport] = useState<ReportItem | null>(null);
   const onPendingCountChangeRef = useRef(onPendingCountChange);
-  onPendingCountChangeRef.current = onPendingCountChange;
+  useEffect(() => {
+    onPendingCountChangeRef.current = onPendingCountChange;
+  }, [onPendingCountChange]);
+
+  const fetchKey = accessToken
+    ? `${statusFilter}:${typeFilter}:${reloadTick}:${accessToken}`
+    : null;
+  const loading = Boolean(fetchKey && loadedKey !== fetchKey);
 
   const loadReports = useCallback(async () => {
-    if (!accessToken) return;
-    setLoading(true);
-    try {
-      const qs = new URLSearchParams({ limit: '50' });
-      if (statusFilter !== 'ALL') qs.set('status', statusFilter);
-      if (typeFilter !== 'ALL') qs.set('targetType', typeFilter);
-
-      const res = await api.get<{ data: ReportItem[]; meta: ReportListMeta }>(
-        `/reports?${qs.toString()}`,
-        { token: accessToken },
-      );
-      const list = res.data || [];
-      setReports(list);
-      setMeta(res.meta || null);
-      if (res.meta?.summary && typeof res.meta.summary.pending === 'number') {
-        onPendingCountChangeRef.current?.(res.meta.summary.pending);
-      } else if (statusFilter === ReportStatus.PENDING) {
-        onPendingCountChangeRef.current?.(res.meta?.total ?? list.length);
-      }
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : 'Không thể tải danh sách báo cáo');
-    } finally {
-      setLoading(false);
-    }
-  }, [accessToken, statusFilter, typeFilter, toast]);
+    setReloadTick((n) => n + 1);
+  }, []);
 
   useEffect(() => {
-    loadReports();
-  }, [loadReports]);
+    if (!accessToken || !fetchKey) return;
+    let active = true;
+    const qs = new URLSearchParams({ limit: '50' });
+    if (statusFilter !== 'ALL') qs.set('status', statusFilter);
+    if (typeFilter !== 'ALL') qs.set('targetType', typeFilter);
+
+    api
+      .get<{ data: ReportItem[]; meta: ReportListMeta }>(`/reports?${qs.toString()}`, {
+        token: accessToken,
+      })
+      .then((res) => {
+        if (!active) return;
+        const list = res.data || [];
+        setReports(list);
+        setMeta(res.meta || null);
+        if (res.meta?.summary && typeof res.meta.summary.pending === 'number') {
+          onPendingCountChangeRef.current?.(res.meta.summary.pending);
+        } else if (statusFilter === ReportStatus.PENDING) {
+          onPendingCountChangeRef.current?.(res.meta?.total ?? list.length);
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        toast.error(err instanceof ApiError ? err.message : 'Không thể tải danh sách báo cáo');
+      })
+      .finally(() => {
+        if (active) setLoadedKey(fetchKey);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [accessToken, statusFilter, typeFilter, fetchKey, toast]);
 
   const getActionDisabledReason = useCallback(
     (report: ReportItem, action: ReportResolutionAction): string | null => {

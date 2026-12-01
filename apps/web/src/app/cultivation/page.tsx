@@ -6,6 +6,7 @@ import { Sparkles, Trophy, ScrollText, Coins, History } from 'lucide-react';
 import {
   CULTIVATION_REALMS,
   QuestType,
+  getRewardSourceLabel,
   type QuestItem,
   type RewardTransactionItem,
   type CultivationRealm,
@@ -90,9 +91,26 @@ export default function CultivationPage() {
 
   useEffect(() => {
     const controller = new AbortController();
-    loadCultivation(controller.signal);
+    if (accessToken) {
+      api
+        .get<{ data: MyCultivationResponse }>('/gamification/me', {
+          token: accessToken,
+          signal: controller.signal,
+        })
+        .then((res) => {
+          if (!controller.signal.aborted) setMyData(res.data);
+        })
+        .catch(() => {});
+    } else {
+      api
+        .get<{ data: QuestItem[] }>('/gamification/quests', { signal: controller.signal })
+        .then((r) => {
+          if (!controller.signal.aborted) setPublicQuests(r.data || []);
+        })
+        .catch(() => {});
+    }
     return () => controller.abort();
-  }, [loadCultivation]);
+  }, [accessToken]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -353,9 +371,11 @@ export default function CultivationPage() {
               <div key={tx.id} className="flex items-center justify-between gap-4 px-4 py-3">
                 <div>
                   <p className="text-sm font-medium text-[var(--text-primary)]">
-                    {tx.note || tx.source}
+                    {tx.note || getRewardSourceLabel(tx.source)}
                   </p>
-                  <p className="text-xs text-[var(--text-muted)]">{formatRelativeTime(tx.createdAt)}</p>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    {getRewardSourceLabel(tx.source)} · {formatRelativeTime(tx.createdAt)}
+                  </p>
                 </div>
                 <div className="text-right">
                   <p

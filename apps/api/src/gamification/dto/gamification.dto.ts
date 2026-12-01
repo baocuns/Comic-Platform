@@ -9,23 +9,9 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { GAMIFICATION_CONFIG_BOUNDS } from 'shared';
 
-export const GAMIFICATION_CONFIG_BOUNDS: Record<string, { min: number; max: number }> = {
-  xp_daily_login: { min: 0, max: 100_000 },
-  coin_daily_login: { min: 0, max: 100_000 },
-  xp_streak_bonus: { min: 0, max: 100_000 },
-  coin_streak_7_bonus: { min: 0, max: 100_000 },
-  streak_max_days: { min: 1, max: 365 },
-  xp_read_chapter: { min: 0, max: 100_000 },
-  coin_read_chapter: { min: 0, max: 100_000 },
-  xp_comment: { min: 0, max: 100_000 },
-  xp_rate: { min: 0, max: 100_000 },
-  coin_rate: { min: 0, max: 100_000 },
-  xp_bookmark: { min: 0, max: 100_000 },
-  coin_level_up: { min: 0, max: 100_000 },
-  coin_welcome: { min: 0, max: 100_000 },
-  author_revenue_percent: { min: 0, max: 100 },
-};
+export { GAMIFICATION_CONFIG_BOUNDS };
 
 export const ALLOWED_GAMIFICATION_KEYS = Object.keys(GAMIFICATION_CONFIG_BOUNDS);
 

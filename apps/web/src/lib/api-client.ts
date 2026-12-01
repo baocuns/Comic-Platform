@@ -109,7 +109,7 @@ class ApiClient {
       }
     }
 
-    let payload: any = null;
+    let payload: unknown = null;
     try {
       payload = await res.json();
     } catch {
@@ -117,11 +117,21 @@ class ApiClient {
     }
 
     if (!res.ok) {
+      const errObj =
+        payload && typeof payload === 'object' && 'error' in payload
+          ? (payload as {
+              error?: {
+                message?: string;
+                code?: string;
+                details?: Array<{ field: string; message: string }>;
+              };
+            }).error
+          : undefined;
       throw new ApiError(
-        payload?.error?.message || res.statusText || 'Đã có lỗi xảy ra',
-        payload?.error?.code || 'HTTP_ERROR',
+        errObj?.message || res.statusText || 'Đã có lỗi xảy ra',
+        errObj?.code || 'HTTP_ERROR',
         res.status,
-        payload?.error?.details,
+        errObj?.details,
       );
     }
 

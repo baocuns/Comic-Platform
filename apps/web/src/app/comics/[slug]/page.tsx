@@ -52,13 +52,17 @@ import { Tabs } from '@/components/ui/tabs';
 
 export default function ComicDetailPage() {
   const params = useParams();
-  const slug = params?.slug as string;
+  const slug = (params?.slug as string) || '';
+  return <ComicDetailContent key={slug} slug={slug} />;
+}
+
+function ComicDetailContent({ slug }: { slug: string }) {
   const { user, accessToken, isHydrated } = useAuthStore();
   const { toast } = useToast();
   const localHistory = useReadingHistoryStore((s) => s.getByComic(undefined, slug));
 
   const [comic, setComic] = useState<ComicDetail | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadedComicKey, setLoadedComicKey] = useState<string | null>(null);
   const [descExpanded, setDescExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<'chapters' | 'ratings'>('chapters');
 
@@ -84,13 +88,44 @@ export default function ComicDetailPage() {
   const [commentHasNext, setCommentHasNext] = useState(false);
   const [commentSort, setCommentSort] = useState<'newest' | 'top'>('newest');
   const [commentScope, setCommentScope] = useState<'all' | 'comic' | 'chapters'>('all');
-  const [loadingComments, setLoadingComments] = useState(true);
+  const [loadedCommentsKey, setLoadedCommentsKey] = useState<string | null>(null);
   const [submittingComment, setSubmittingComment] = useState(false);
 
   // Recommendations & Report
   const [recommendations, setRecommendations] = useState<ComicSummary[]>([]);
   const [recReason, setRecReason] = useState('Có thể bạn sẽ thích');
   const [reportOpen, setReportOpen] = useState(false);
+
+  const comicFetchKey = slug && isHydrated ? `${slug}:${accessToken ?? ''}` : null;
+  const loading = !isHydrated || (Boolean(comicFetchKey) && loadedComicKey !== comicFetchKey);
+
+  const commentsFetchKey = comic?.id
+    ? `${comic.id}:${commentSort}:${commentScope}:${accessToken ?? ''}`
+    : null;
+  const loadingComments = Boolean(commentsFetchKey && loadedCommentsKey !== commentsFetchKey);
+
+  const applyComicData = useCallback((data: ComicDetail) => {
+    setComic(data);
+    trackComicView(data);
+
+    if (data.userState) {
+      setIsBookmarked(data.userState.isBookmarked);
+      setReadingStatus(data.userState.readingStatus || ReadingListStatus.READING);
+      setIsFavorite(data.userState.isFavorite);
+      setNotifyUpdate(data.userState.notifyUpdate);
+      setIsFollowingAuthor(data.userState.isFollowingAuthor);
+      setMyScore(data.userState.myRating?.score || 0);
+      setMyReview(data.userState.myRating?.review || '');
+    } else {
+      setIsBookmarked(false);
+      setReadingStatus(ReadingListStatus.READING);
+      setIsFavorite(false);
+      setNotifyUpdate(true);
+      setIsFollowingAuthor(false);
+      setMyScore(0);
+      setMyReview('');
+    }
+  }, []);
 
   const loadComic = useCallback(async (signal?: AbortSignal) => {
     if (!slug) return;
@@ -100,60 +135,47 @@ export default function ComicDetailPage() {
         signal,
       });
       if (signal?.aborted) return;
-      const data = res.data;
-      setComic(data);
-      trackComicView(data);
-
-      if (data.userState) {
-        setIsBookmarked(data.userState.isBookmarked);
-        setReadingStatus(data.userState.readingStatus || ReadingListStatus.READING);
-        setIsFavorite(data.userState.isFavorite);
-        setNotifyUpdate(data.userState.notifyUpdate);
-        setIsFollowingAuthor(data.userState.isFollowingAuthor);
-        setMyScore(data.userState.myRating?.score || 0);
-        setMyReview(data.userState.myRating?.review || '');
-      } else {
-        setIsBookmarked(false);
-        setReadingStatus(ReadingListStatus.READING);
-        setIsFavorite(false);
-        setNotifyUpdate(true);
-        setIsFollowingAuthor(false);
-        setMyScore(0);
-        setMyReview('');
-      }
+      applyComicData(res.data);
     } catch {
       if (!signal?.aborted) {
         setComic(null);
       }
     } finally {
-      if (!signal?.aborted) {
-        setLoading(false);
+      if (!signal?.aborted && comicFetchKey) {
+        setLoadedComicKey(comicFetchKey);
       }
     }
-  }, [slug, accessToken]);
+  }, [slug, accessToken, applyComicData, comicFetchKey]);
 
   useEffect(() => {
-    setComic(null);
-    setLoading(true);
-    setDescExpanded(false);
-    setActiveTab('chapters');
-    setShowRatingForm(false);
-    setHoverStar(0);
-    setReportOpen(false);
-    setRatings([]);
-    setComments([]);
-    setRecommendations([]);
-
-    if (!slug || !isHydrated) return;
-
+    if (!slug || !isHydrated || !comicFetchKey) return;
     const controller = new AbortController();
-    loadComic(controller.signal);
+
+    api
+      .get<{ data: ComicDetail }>(`/comics/${slug}`, {
+        token: accessToken,
+        signal: controller.signal,
+      })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        applyComicData(res.data);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setComic(null);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoadedComicKey(comicFetchKey);
+        }
+      });
+
     return () => controller.abort();
-  }, [slug, isHydrated, loadComic]);
+  }, [slug, isHydrated, accessToken, comicFetchKey, applyComicData]);
 
   const loadComments = useCallback(
     async (comicId: string, pageNum = 1, append = false, signal?: AbortSignal) => {
-      if (!append) setLoadingComments(true);
       try {
         const res = await api.get<{ data: CommentItem[]; meta: { total: number; hasNext: boolean } }>(
           `/comments/comic/${comicId}?page=${pageNum}&sort=${commentSort}&scope=${commentScope}`,
@@ -167,8 +189,8 @@ export default function ComicDetailPage() {
       } catch {
         // Ignore abort / transient error
       } finally {
-        if (!signal?.aborted) {
-          setLoadingComments(false);
+        if (!signal?.aborted && !append) {
+          setLoadedCommentsKey(`${comicId}:${commentSort}:${commentScope}:${accessToken ?? ''}`);
         }
       }
     },
@@ -214,11 +236,33 @@ export default function ComicDetailPage() {
   }, [comic?.id, accessToken]);
 
   useEffect(() => {
-    if (!comic?.id) return;
+    if (!comic?.id || !commentsFetchKey) return;
     const controller = new AbortController();
-    loadComments(comic.id, 1, false, controller.signal);
+    const comicId = comic.id;
+
+    api
+      .get<{ data: CommentItem[]; meta: { total: number; hasNext: boolean } }>(
+        `/comments/comic/${comicId}?page=1&sort=${commentSort}&scope=${commentScope}`,
+        { token: accessToken, signal: controller.signal },
+      )
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setComments(res.data);
+        setCommentTotal(res.meta.total);
+        setCommentHasNext(res.meta.hasNext);
+        setCommentPage(1);
+      })
+      .catch(() => {
+        // Ignore abort / transient error
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoadedCommentsKey(commentsFetchKey);
+        }
+      });
+
     return () => controller.abort();
-  }, [comic?.id, loadComments]);
+  }, [comic?.id, commentSort, commentScope, accessToken, commentsFetchKey]);
 
   const handleSaveBookmark = async (status: ReadingListStatus, nextFav = isFavorite, nextNotify = notifyUpdate) => {
     if (!accessToken || !comic) {

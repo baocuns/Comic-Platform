@@ -16,6 +16,115 @@ function errResponse(status: number, message: string, code = 'ERROR') {
   return NextResponse.json({ success: false, error: { code, message, statusCode: status } }, { status });
 }
 
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const ALLOWED_IMAGE_MIME = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
+
+const globalForRateLimit = globalThis as unknown as {
+  __owocRateLimitBuckets?: Map<string, number[]>;
+};
+
+function assertRateLimit(req: NextRequest, bucket: string, limit: number, windowMs: number) {
+  if (!globalForRateLimit.__owocRateLimitBuckets) {
+    globalForRateLimit.__owocRateLimitBuckets = new Map();
+  }
+  const store = globalForRateLimit.__owocRateLimitBuckets;
+  const ip =
+    req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    req.headers.get('x-real-ip') ||
+    'local';
+  const authPrefix = (req.headers.get('authorization') || '').slice(0, 32);
+  const key = `${bucket}:${ip}:${authPrefix}`;
+  const now = Date.now();
+  const recent = (store.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= limit) {
+    throw new StoreError(429, 'Bạn thao tác quá nhanh, vui lòng thử lại sau ít phút', 'TOO_MANY_REQUESTS');
+  }
+  recent.push(now);
+  store.set(key, recent);
+}
+
+function isHttpsRequest(req: NextRequest): boolean {
+  const forwardedProto = req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+  if (forwardedProto) return forwardedProto === 'https';
+  return req.nextUrl.protocol === 'https:';
+}
+
+function getRefreshCookieOptions(req: NextRequest) {
+  const secure = isHttpsRequest(req);
+  return {
+    httpOnly: true,
+    sameSite: (secure ? 'none' : 'lax') as 'none' | 'lax',
+    secure,
+    ...(secure ? { partitioned: true } : {}),
+    path: '/',
+    maxAge: 60 * 60 * 24 * 7,
+  };
+}
+
+function assertTrustedOrigin(req: NextRequest) {
+  const origin = req.headers.get('origin');
+  if (!origin) return;
+  try {
+    const parsedOrigin = new URL(origin);
+    const requestHost = (
+      req.headers.get('x-forwarded-host') ||
+      req.headers.get('host') ||
+      req.nextUrl.host ||
+      ''
+    )
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const originHost = parsedOrigin.host.toLowerCase();
+    if (requestHost && originHost === requestHost) return;
+    if (
+      process.env.NODE_ENV !== 'production' &&
+      (parsedOrigin.hostname === 'localhost' || parsedOrigin.hostname === '127.0.0.1')
+    ) {
+      return;
+    }
+  } catch {
+    // Fall through to forbidden error
+  }
+  throw new StoreError(403, 'Nguồn yêu cầu không hợp lệ', 'FORBIDDEN_ORIGIN');
+}
+
+async function fileToSafeImageUrl(file: File, fallbackUrl: string): Promise<string> {
+  if (file.size === 0) return fallbackUrl;
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new StoreError(400, 'Ảnh tải lên vượt quá giới hạn 10MB');
+  }
+  const mime = (file.type || '').toLowerCase();
+  if (mime && !ALLOWED_IMAGE_MIME.has(mime)) {
+    throw new StoreError(400, 'Chỉ hỗ trợ định dạng ảnh JPG, PNG, WebP, GIF hoặc AVIF');
+  }
+  const resolvedMime = mime || 'image/webp';
+  const bytes = Buffer.from(await file.arrayBuffer());
+  return `data:${resolvedMime};base64,${bytes.toString('base64')}`;
+}
+
+async function readUploadedFiles(req: NextRequest, fieldNames: string[]): Promise<File[]> {
+  const ct = req.headers.get('content-type') || '';
+  if (!ct.includes('multipart/form-data')) return [];
+  const fd = await req.formData();
+  const files: File[] = [];
+  for (const name of fieldNames) {
+    for (const entry of fd.getAll(name)) {
+      if (entry instanceof File) {
+        files.push(entry);
+      }
+    }
+  }
+  return files;
+}
+
 async function readJsonBody(req: NextRequest): Promise<Record<string, unknown>> {
   const ct = req.headers.get('content-type') || '';
   if (!ct.includes('application/json')) return {};
@@ -39,15 +148,11 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
   try {
     // ═══════════ AUTH ═══════════
     if (method === 'POST' && p === '/auth/login') {
+      assertRateLimit(req, 'auth_login', 20, 60_000);
       const body = await readJsonBody(req);
       const res = store.login(String(body.identifier || ''), String(body.password || ''));
       const out = ok({ user: res.user, accessToken: res.accessToken, expiresIn: res.expiresIn });
-      out.cookies.set(REFRESH_COOKIE, res.refreshToken, {
-        httpOnly: true,
-        sameSite: 'lax',
-        path: '/',
-        maxAge: 60 * 60 * 24 * 7,
-      });
+      out.cookies.set(REFRESH_COOKIE, res.refreshToken, getRefreshCookieOptions(req));
       return out;
     }
 
@@ -60,32 +165,37 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
         password: String(body.password || ''),
       });
       const out = ok({ user: res.user, accessToken: res.accessToken, expiresIn: res.expiresIn }, undefined, 201);
-      out.cookies.set(REFRESH_COOKIE, res.refreshToken, {
-        httpOnly: true,
-        sameSite: 'lax',
-        path: '/',
-        maxAge: 60 * 60 * 24 * 7,
-      });
+      out.cookies.set(REFRESH_COOKIE, res.refreshToken, getRefreshCookieOptions(req));
       return out;
     }
 
     if (method === 'POST' && p === '/auth/refresh') {
+      assertTrustedOrigin(req);
       const res = store.refresh(refreshCookie);
       const out = ok({ user: res.user, accessToken: res.accessToken, expiresIn: res.expiresIn });
-      out.cookies.set(REFRESH_COOKIE, res.refreshToken, {
-        httpOnly: true,
-        sameSite: 'lax',
-        path: '/',
-        maxAge: 60 * 60 * 24 * 7,
-      });
+      out.cookies.set(REFRESH_COOKIE, res.refreshToken, getRefreshCookieOptions(req));
       return out;
     }
 
     if (method === 'POST' && p === '/auth/logout') {
+      assertTrustedOrigin(req);
       const res = store.logout(token, refreshCookie);
       const out = ok(res);
-      out.cookies.delete(REFRESH_COOKIE);
+      out.cookies.set(REFRESH_COOKIE, '', {
+        ...getRefreshCookieOptions(req),
+        maxAge: 0,
+      });
       return out;
+    }
+
+    if (method === 'PATCH' && p === '/auth/password') {
+      const body = await readJsonBody(req);
+      return ok(
+        store.changePassword(token, {
+          currentPassword: typeof body.currentPassword === 'string' ? body.currentPassword : undefined,
+          newPassword: String(body.newPassword || ''),
+        }),
+      );
     }
 
     if (method === 'GET' && p === '/auth/me') {
@@ -170,6 +280,7 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       return ok(store.getChapterDetail(segments[1], token, true));
     }
     if (method === 'POST' && segments[0] === 'chapters' && segments[2] === 'unlock') {
+      assertRateLimit(req, 'chapter_unlock', 20, 60_000);
       return ok(store.unlockChapter(segments[1], token));
     }
     if (method === 'POST' && segments[0] === 'chapters' && segments[2] === 'publish') {
@@ -201,6 +312,28 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
     if (method === 'GET' && segments[0] === 'comments' && segments[1] === 'chapter' && segments.length === 3) {
       const res = store.getComments({ chapterId: segments[2] }, query, token);
       return ok(res.data, res.meta);
+    }
+    if (method === 'POST' && segments[0] === 'comments' && segments[1] === 'comic' && segments.length === 3) {
+      const body = await readJsonBody(req);
+      return ok(
+        store.createComment(token, {
+          ...(body as Parameters<typeof store.createComment>[1]),
+          comicId: segments[2],
+        }),
+        undefined,
+        201,
+      );
+    }
+    if (method === 'POST' && segments[0] === 'comments' && segments[1] === 'chapter' && segments.length === 3) {
+      const body = await readJsonBody(req);
+      return ok(
+        store.createComment(token, {
+          ...(body as Parameters<typeof store.createComment>[1]),
+          chapterId: segments[2],
+        }),
+        undefined,
+        201,
+      );
     }
     if (method === 'POST' && p === '/comments') {
       const body = await readJsonBody(req);
@@ -248,14 +381,21 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       return ok(store.recordHistory(token, body as Parameters<typeof store.recordHistory>[1]));
     }
     if (method === 'POST' && p === '/history/sync') {
+      assertRateLimit(req, 'history_sync', 10, 60_000);
       const body = await readJsonBody(req);
-      const items = Array.isArray(body.items) ? body.items : [];
+      const items = Array.isArray(body.items) ? body.items.slice(0, 30) : [];
+      let synced = 0;
       for (const it of items) {
         if (it && typeof it === 'object' && 'comicId' in it && 'chapterId' in it) {
-          store.recordHistory(token, it as Parameters<typeof store.recordHistory>[1]);
+          try {
+            store.recordHistory(token, it as Parameters<typeof store.recordHistory>[1]);
+            synced += 1;
+          } catch {
+            // Skip invalid/locked chapters cleanly
+          }
         }
       }
-      return ok({ synced: items.length });
+      return ok({ synced });
     }
     if (method === 'DELETE' && p === '/history') {
       return ok(store.clearHistory(token));
@@ -276,16 +416,19 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       return ok(res.data, res.meta);
     }
     if (method === 'GET' && p === '/gamification/config') {
-      return ok(store.getConfigs());
+      return ok(store.getConfigs(token));
     }
     if (method === 'PATCH' && p === '/gamification/config') {
       const body = await readJsonBody(req);
-      return ok(store.updateConfigs(token, (body.configs as Array<{ key: string; value: number }>) || []));
+      const updates = (body.updates ?? body.configs) as Array<{ key: string; value: number }> | undefined;
+      return ok(store.updateConfigs(token, updates || []));
     }
     if (method === 'POST' && p === '/gamification/check-in') {
+      assertRateLimit(req, 'check_in', 10, 60_000);
       return ok(store.checkIn(token));
     }
     if (method === 'POST' && segments[0] === 'gamification' && segments[1] === 'quests' && segments[3] === 'claim') {
+      assertRateLimit(req, 'quest_claim', 20, 60_000);
       return ok(store.claimQuest(segments[2], token));
     }
 
@@ -367,6 +510,13 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       const body = await readJsonBody(req);
       return ok(store.updateMyProfile(token, body as Parameters<typeof store.updateMyProfile>[1]));
     }
+    if (method === 'PATCH' && p === '/users/me/banner-position') {
+      const body = await readJsonBody(req);
+      return ok(store.updateBannerPosition(token, Number(body.position)));
+    }
+    if (method === 'DELETE' && p === '/users/me/banner') {
+      return ok(store.removeBanner(token));
+    }
     if (method === 'POST' && segments[0] === 'users' && segments[2] === 'follow') {
       return ok(store.followUser(segments[1], token));
     }
@@ -432,9 +582,176 @@ async function handle(req: NextRequest, context: { params: Promise<{ path: strin
       return ok(store.reviewAuthorApplication(segments[2], token, body as Parameters<typeof store.reviewAuthorApplication>[2]));
     }
 
-    // ═══════════ UPLOADS FALLBACK ═══════════
+    // ═══════════ WALLET & BILLING ═══════════
+    if (method === 'GET' && p === '/wallet/overview') {
+      return ok(store.getWalletOverview(token));
+    }
+    if (method === 'GET' && p === '/wallet/analytics') {
+      return ok(store.getBillingAnalytics(token));
+    }
+    if (method === 'POST' && p === '/wallet/deposits') {
+      assertRateLimit(req, 'wallet_deposit', 15, 60_000);
+      const body = await readJsonBody(req);
+      return ok(
+        store.createDepositOrder(token, {
+          packageCode: String(body.packageCode || ''),
+          paymentMethod: typeof body.paymentMethod === 'string' ? body.paymentMethod : undefined,
+          idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined,
+        }),
+        undefined,
+        201,
+      );
+    }
+    if (method === 'POST' && segments[0] === 'wallet' && segments[1] === 'deposits' && segments[3] === 'confirm') {
+      assertRateLimit(req, 'wallet_deposit_confirm', 15, 60_000);
+      const body = await readJsonBody(req);
+      const outcome = body.outcome === 'FAILED' ? 'FAILED' : 'COMPLETED';
+      return ok(store.confirmDepositOrder(segments[2], token, outcome));
+    }
+    if (method === 'POST' && p === '/wallet/payout-accounts') {
+      const body = await readJsonBody(req);
+      return ok(
+        store.addPayoutAccount(token, body as Parameters<typeof store.addPayoutAccount>[1]),
+        undefined,
+        201,
+      );
+    }
+    if (method === 'DELETE' && segments[0] === 'wallet' && segments[1] === 'payout-accounts' && segments.length === 3) {
+      return ok(store.deletePayoutAccount(segments[2], token));
+    }
+    if (method === 'POST' && p === '/wallet/withdrawals') {
+      assertRateLimit(req, 'wallet_withdraw', 10, 60_000);
+      const body = await readJsonBody(req);
+      return ok(
+        store.createWithdrawalRequest(token, {
+          payoutAccountId: String(body.payoutAccountId || ''),
+          grossCoins: Number(body.grossCoins),
+          idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined,
+        }),
+        undefined,
+        201,
+      );
+    }
+    if (method === 'POST' && segments[0] === 'wallet' && segments[1] === 'withdrawals' && segments[3] === 'cancel') {
+      return ok(store.cancelWithdrawalRequest(segments[2], token));
+    }
+    if (method === 'POST' && p === '/wallet/convert-earnings') {
+      assertRateLimit(req, 'wallet_convert', 10, 60_000);
+      const body = await readJsonBody(req);
+      return ok(store.convertEarningsToSpendable(token, Number(body.amountCoins)));
+    }
+    if (method === 'GET' && p === '/wallet/admin/withdrawals') {
+      return ok(store.getAdminWithdrawals(token, query.get('status')));
+    }
+    if (method === 'PATCH' && segments[0] === 'wallet' && segments[1] === 'admin' && segments[2] === 'withdrawals' && segments[4] === 'review') {
+      const body = await readJsonBody(req);
+      return ok(
+        store.reviewAdminWithdrawal(
+          segments[3],
+          token,
+          body as Parameters<typeof store.reviewAdminWithdrawal>[2],
+        ),
+      );
+    }
+
+    // ═══════════ SUBSCRIPTIONS ═══════════
+    if (method === 'GET' && (p === '/subscriptions/catalog' || p === '/subscriptions/me')) {
+      return ok(store.getSubscriptionCatalog(token));
+    }
+    if (method === 'POST' && p === '/subscriptions/waitlist') {
+      return ok(store.toggleSubscriptionWaitlist(token));
+    }
+    if (method === 'POST' && p === '/subscriptions/checkout') {
+      assertRateLimit(req, 'sub_checkout', 10, 60_000);
+      const body = await readJsonBody(req);
+      return ok(
+        store.checkoutSubscription(token, body as Parameters<typeof store.checkoutSubscription>[1]),
+        undefined,
+        201,
+      );
+    }
+    if (method === 'POST' && p === '/subscriptions/cancel') {
+      return ok(store.setSubscriptionCancelAtPeriodEnd(token, true));
+    }
+    if (method === 'POST' && p === '/subscriptions/resume') {
+      return ok(store.setSubscriptionCancelAtPeriodEnd(token, false));
+    }
+    if (method === 'POST' && p === '/subscriptions/sandbox/renew') {
+      assertRateLimit(req, 'sub_renew', 10, 60_000);
+      return ok(store.simulateSandboxRenewal(token));
+    }
+    if (method === 'GET' && p === '/subscriptions/admin/overview') {
+      return ok(store.getAdminSubscriptionOverview(token));
+    }
+    if (method === 'PATCH' && p === '/subscriptions/admin/config') {
+      const body = await readJsonBody(req);
+      return ok(store.updateAdminSubscriptionConfig(token, body));
+    }
+
+    // ═══════════ UPLOADS ═══════════
+    if (method === 'POST' && p === '/uploads/users/me/avatar') {
+      const files = await readUploadedFiles(req, ['file']);
+      const imageUrl = files[0]
+        ? await fileToSafeImageUrl(files[0], '/seed/covers/cover-1.webp')
+        : '/seed/covers/cover-1.webp';
+      return ok(store.uploadUserAvatar(token, imageUrl), undefined, 201);
+    }
+    if (method === 'POST' && p === '/uploads/users/me/banner') {
+      const files = await readUploadedFiles(req, ['file']);
+      const imageUrl = files[0]
+        ? await fileToSafeImageUrl(files[0], '/seed/banners/banner-1.webp')
+        : '/seed/banners/banner-1.webp';
+      return ok(store.uploadUserBanner(token, imageUrl), undefined, 201);
+    }
+    if (
+      method === 'POST' &&
+      segments[0] === 'uploads' &&
+      segments[1] === 'comics' &&
+      segments.length === 4 &&
+      (segments[3] === 'cover' || segments[3] === 'banner')
+    ) {
+      const kind = segments[3];
+      const fallback = kind === 'cover' ? '/seed/covers/cover-1.webp' : '/seed/banners/banner-1.webp';
+      const files = await readUploadedFiles(req, ['file']);
+      const imageUrl = files[0] ? await fileToSafeImageUrl(files[0], fallback) : fallback;
+      return ok(store.uploadComicImage(segments[2], kind, token, imageUrl), undefined, 201);
+    }
+    if (
+      method === 'POST' &&
+      segments[0] === 'uploads' &&
+      segments[1] === 'chapters' &&
+      segments[3] === 'pages' &&
+      (segments.length === 4 || (segments.length === 5 && segments[4] === 'append'))
+    ) {
+      const append = segments[4] === 'append';
+      const files = await readUploadedFiles(req, ['files', 'file']);
+      const imageUrls = files.length
+        ? await Promise.all(
+            files.map((file, idx) =>
+              fileToSafeImageUrl(file, `/seed/pages/page-${(idx % 6) + 1}.webp`),
+            ),
+          )
+        : ['/seed/pages/page-1.webp'];
+      return ok(store.uploadChapterPages(segments[2], token, imageUrls, append), undefined, 201);
+    }
+    if (
+      method === 'POST' &&
+      segments[0] === 'uploads' &&
+      segments[1] === 'news' &&
+      (segments[2] === 'cover' || segments[2] === 'content')
+    ) {
+      const files = await readUploadedFiles(req, ['file']);
+      const imageUrl = files[0]
+        ? await fileToSafeImageUrl(files[0], '/seed/news/news-1.webp')
+        : '/seed/news/news-1.webp';
+      return ok(store.uploadNewsAsset(token, imageUrl), undefined, 201);
+    }
     if (method === 'POST' && segments[0] === 'uploads') {
-      return ok({ url: '/seed/covers/cover-1.webp', uploaded: true });
+      const files = await readUploadedFiles(req, ['file']);
+      const imageUrl = files[0]
+        ? await fileToSafeImageUrl(files[0], '/seed/covers/cover-1.webp')
+        : '/seed/covers/cover-1.webp';
+      return ok(store.uploadNewsAsset(token, imageUrl), undefined, 201);
     }
 
     return errResponse(404, `Endpoint not found: ${method} ${p}`, 'NOT_FOUND');

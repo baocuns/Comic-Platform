@@ -1,13 +1,22 @@
+import crypto from 'crypto';
 import {
   ApprovalStatus,
   AuthorApplicationStatus,
+  BillingCycle,
   CULTIVATION_REALMS,
   ComicStatus,
   ComicType,
   ContentRating,
+  DAILY_REWARD_CAPS,
+  DEFAULT_SUBSCRIPTION_FLAGS,
+  DEPOSIT_PACKAGES,
+  DEPOSIT_PACKAGE_MAP,
+  DepositOrderStatus,
+  MAX_SAFE_COIN_BALANCE,
   ModerationTargetType,
   NewsCategory,
   NotificationType,
+  PayoutMethod,
   QuestAction,
   QuestType,
   ReadingListStatus,
@@ -15,11 +24,35 @@ import {
   ReportResolutionAction,
   ReportStatus,
   ReportTargetType,
+  SUBSCRIPTION_PLAN_CATALOG,
+  SUBSCRIPTION_PLAN_LIST,
+  SubscriptionRolloutMode,
+  SubscriptionStatus,
+  SubscriptionTier,
   UserRole,
+  WithdrawalStatus,
+  applyXpMultiplier,
+  calculateDailyCheckIn,
+  calculateDiscountedChapterUnlock,
+  calculateLevelProgression,
+  calculateWithdrawalQuote,
+  clampSafeBalance,
   getCultivationInfo,
+  getPlanPriceVnd,
+  getRewardSourceLabel,
+  getVnPeriodKeys,
+  isEligibleForCommentReward,
+  isEligibleForReadReward,
+  maskAccountNumber,
   normalizeSearchText,
-  xpRequiredForLevel,
+  resolveUserEntitlements,
+  validateChapterPrice,
+  validateGamificationConfigUpdates,
+  validatePayoutAccountInput,
+  type AdminSubscriptionOverviewResponse,
+  type AdminWithdrawalItem,
   type AuthorApplicationItem,
+  type BillingAnalyticsResponse,
   type BookmarkItem,
   type ChapterDetail,
   type ChapterPurchaseItem,
@@ -27,13 +60,17 @@ import {
   type ComicDetail,
   type ComicSummary,
   type CommentItem,
+  type DailyCappedSource,
+  type DepositOrderItem,
   type GenreItem,
   type HistoryItem,
   type ModerationItem,
+  type MonthlyCashflowPoint,
   type NewsItem,
   type NotificationItem,
   type PageItem,
   type PaginationMeta,
+  type PayoutAccountItem,
   type PublicUser,
   type PurchaseHistoryResponse,
   type QuestItem,
@@ -42,7 +79,14 @@ import {
   type ReportItem,
   type ReportListMeta,
   type RewardTransactionItem,
+  type SpendingCategoryPoint,
+  type SubscriptionCatalogResponse,
+  type SubscriptionEntitlements,
+  type SystemSubscriptionFlags,
   type UserProfile,
+  type UserSubscriptionRecord,
+  type WalletOverviewResponse,
+  type WithdrawalRequestItem,
 } from 'shared';
 
 export class StoreError extends Error {
@@ -57,8 +101,44 @@ export class StoreError extends Error {
 
 interface InternalUser extends UserProfile {
   password: string;
+  withdrawableCoins?: number;
+  escrowedCoins?: number;
   bannedReason?: string | null;
   bannedUntil?: string | null;
+}
+
+interface InternalDepositOrder extends DepositOrderItem {
+  userId: string;
+  idempotencyKey?: string;
+}
+
+interface InternalPayoutAccount extends PayoutAccountItem {
+  userId: string;
+  accountNumber: string;
+  deletedAt: string | null;
+}
+
+interface InternalWithdrawalRequest {
+  id: string;
+  userId: string;
+  payoutAccountId: string;
+  grossCoins: number;
+  feePercent: number;
+  feeCoins: number;
+  netCoins: number;
+  netVnd: number;
+  status: WithdrawalStatus;
+  idempotencyKey?: string;
+  reviewedBy: string | null;
+  reviewNote: string | null;
+  providerRef: string | null;
+  createdAt: string;
+  processedAt: string | null;
+}
+
+interface InternalUserSubscription extends UserSubscriptionRecord {
+  userId: string;
+  lastStipendCycleKey: string | null;
 }
 
 interface InternalChapter {
@@ -225,6 +305,7 @@ interface InternalQuestDef {
 interface InternalQuestProgress {
   userId: string;
   questId: string;
+  periodKey: string;
   progress: number;
   isCompleted: boolean;
   claimedAt: string | null;
@@ -298,14 +379,47 @@ function paginate<T>(items: T[], page: number, limit: number): { data: T[]; meta
   };
 }
 
-function isSameUtcDate(isoA: string | null | undefined, dateB: Date): boolean {
-  if (!isoA) return false;
-  const d = new Date(isoA);
-  return (
-    d.getUTCFullYear() === dateB.getUTCFullYear() &&
-    d.getUTCMonth() === dateB.getUTCMonth() &&
-    d.getUTCDate() === dateB.getUTCDate()
-  );
+const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
+const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+const globalForSecret = globalThis as unknown as { __owocMockTokenSecret?: string };
+
+function getSigningSecret(): string {
+  if (process.env.MOCK_TOKEN_SECRET && process.env.MOCK_TOKEN_SECRET.length >= 16) {
+    return process.env.MOCK_TOKEN_SECRET;
+  }
+  if (!globalForSecret.__owocMockTokenSecret) {
+    globalForSecret.__owocMockTokenSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return globalForSecret.__owocMockTokenSecret;
+}
+
+function signPayload(payload: string): string {
+  return crypto.createHmac('sha256', getSigningSecret()).update(payload).digest('hex');
+}
+
+function verifySignedToken(
+  rawToken: string,
+  expectedPrefix: 'mock' | 'rt',
+  maxAgeMs: number,
+): string | null {
+  const dotIdx = rawToken.lastIndexOf('.');
+  if (dotIdx <= 0) return null;
+  const payload = rawToken.slice(0, dotIdx);
+  const providedSig = rawToken.slice(dotIdx + 1);
+  if (!/^[a-f0-9]{64}$/i.test(providedSig)) return null;
+
+  const expectedSig = signPayload(payload);
+  const a = Buffer.from(providedSig, 'hex');
+  const b = Buffer.from(expectedSig, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+
+  const match = new RegExp(`^${expectedPrefix}_([a-zA-Z0-9-]+)_(\\d+)_[a-f0-9]+$`).exec(payload);
+  if (!match) return null;
+  const userId = match[1];
+  const issuedAt = Number(match[2]);
+  if (!Number.isFinite(issuedAt) || Date.now() - issuedAt > maxAgeMs) return null;
+  return userId;
 }
 
 export class MockApiStore {
@@ -313,6 +427,9 @@ export class MockApiStore {
   private users: InternalUser[] = [];
   private tokens = new Map<string, string>(); // token -> userId
   private refreshTokens = new Map<string, string>(); // refreshToken -> userId
+  private revokedTokens = new Set<string>();
+  private rewardIdempotencyKeys = new Set<string>();
+  private lastCommentRewardAt = new Map<string, number>();
   private genres: GenreItem[] = [];
   private comics: InternalComic[] = [];
   private chapters: InternalChapter[] = [];
@@ -332,6 +449,17 @@ export class MockApiStore {
   private reports: InternalReport[] = [];
   private moderationLogs: InternalModerationLog[] = [];
   private authorApplications: AuthorApplicationItem[] = [];
+  private subscriptionFlags: SystemSubscriptionFlags = {
+    mode: DEFAULT_SUBSCRIPTION_FLAGS.mode,
+    enabledTiers: { ...DEFAULT_SUBSCRIPTION_FLAGS.enabledTiers },
+    depositsEnabled: DEFAULT_SUBSCRIPTION_FLAGS.depositsEnabled,
+    withdrawalsEnabled: DEFAULT_SUBSCRIPTION_FLAGS.withdrawalsEnabled,
+  };
+  private subscriptions: InternalUserSubscription[] = [];
+  private subscriptionWaitlist = new Set<string>();
+  private depositOrders: InternalDepositOrder[] = [];
+  private payoutAccounts: InternalPayoutAccount[] = [];
+  private withdrawals: InternalWithdrawalRequest[] = [];
 
   constructor() {
     this.seed();
@@ -359,6 +487,7 @@ export class MockApiStore {
       { key: 'xp_rate', value: 15, label: 'XP Đánh giá truyện', description: 'XP đánh giá lần đầu' },
       { key: 'coin_rate', value: 5, label: 'Xu Đánh giá truyện', description: 'Xu đánh giá lần đầu' },
       { key: 'xp_bookmark', value: 5, label: 'XP Lưu truyện', description: 'XP khi thêm truyện vào tủ' },
+      { key: 'xp_follow', value: 5, label: 'XP Theo dõi thành viên', description: 'XP khi theo dõi tác giả/đạo hữu' },
       { key: 'coin_level_up', value: 15, label: 'Xu Thăng cấp', description: 'Xu thưởng mỗi lần thăng cấp' },
       { key: 'coin_welcome', value: 30, label: 'Xu Tân thủ', description: 'Xu tặng tài khoản mới' },
       { key: 'author_revenue_percent', value: 70, label: 'Tỷ lệ chia sẻ tác giả (%)', description: 'Doanh thu Xu cho tác giả' },
@@ -412,6 +541,8 @@ export class MockApiStore {
         isTrusted: true,
         isBanned: false,
         coins: 500,
+        withdrawableCoins: 420,
+        escrowedCoins: 0,
         experience: 320,
         totalExperience: 68500,
         level: 42,
@@ -438,6 +569,8 @@ export class MockApiStore {
         isTrusted: true,
         isBanned: false,
         coins: 240,
+        withdrawableCoins: 640,
+        escrowedCoins: 300,
         experience: 140,
         totalExperience: 19400,
         level: 21,
@@ -464,6 +597,8 @@ export class MockApiStore {
         isTrusted: true,
         isBanned: false,
         coins: 180,
+        withdrawableCoins: 310,
+        escrowedCoins: 0,
         experience: 95,
         totalExperience: 8200,
         level: 14,
@@ -1125,9 +1260,84 @@ export class MockApiStore {
     ];
 
     this.transactions = [
-      { id: 'tx-1', userId: 'user-reader-1', currency: 'COIN', amount: 30, source: 'welcome_bonus', sourceId: null, balanceAfter: 30, note: 'Quà tặng gia nhập OWOC', createdAt: ago(86400000 * 5) },
+      { id: 'tx-1', userId: 'user-reader-1', currency: 'COIN', amount: 30, source: 'welcome_bonus', sourceId: null, balanceAfter: 30, note: 'Quà tặng gia nhập OWOC', createdAt: ago(86400000 * 48) },
+      { id: 'tx-1b', userId: 'user-reader-1', currency: 'COIN', amount: 100, source: 'wallet_deposit', sourceId: 'dep-seed-1', balanceAfter: 130, note: 'Nạp 100 Xu (100.000đ)', createdAt: ago(86400000 * 32) },
+      { id: 'tx-1c', userId: 'user-reader-1', currency: 'COIN', amount: 5, source: 'deposit_bonus', sourceId: 'dep-seed-1', balanceAfter: 135, note: 'Thưởng nạp gói Gói Độc Giả', createdAt: ago(86400000 * 32) },
+      { id: 'tx-1d', userId: 'user-reader-1', currency: 'COIN', amount: -25, source: 'unlock_chapter', sourceId: null, balanceAfter: 110, note: 'Mở khóa chương VIP kỳ trước', createdAt: ago(86400000 * 14) },
       { id: 'tx-2', userId: 'user-reader-1', currency: 'XP', amount: 15, source: 'daily_checkin', sourceId: null, balanceAfter: 5100, note: 'Điểm danh chuỗi 3 ngày', createdAt: ago(86400000) },
       { id: 'tx-3', userId: 'user-reader-1', currency: 'COIN', amount: 10, source: 'quest_claim', sourceId: 'quest-2', balanceAfter: 120, note: 'Hoàn thành nhiệm vụ Đọc 3 chương', createdAt: ago(43200000) },
+      { id: 'tx-a1', userId: 'user-author-1', currency: 'COIN', amount: 540, source: 'author_revenue', sourceId: null, balanceAfter: 540, note: 'Tổng hợp doanh thu chương VIP tháng trước', createdAt: ago(86400000 * 35) },
+      { id: 'tx-a2', userId: 'user-author-1', currency: 'COIN', amount: 400, source: 'author_revenue', sourceId: null, balanceAfter: 940, note: 'Doanh thu VIP từ Vân Sơn Kiếm Lộ', createdAt: ago(86400000 * 6) },
+      { id: 'tx-a3', userId: 'user-author-1', currency: 'COIN', amount: -300, source: 'author_withdrawal', sourceId: 'wd-seed-2', balanceAfter: 640, note: 'Tạm giữ rút 300 Xu doanh thu (294.000đ)', createdAt: ago(86400000 * 1) },
+    ];
+
+    this.depositOrders = [
+      {
+        id: 'dep-seed-1',
+        userId: 'user-reader-1',
+        packageCode: 'pack_100',
+        packageLabel: 'Gói Độc Giả',
+        amountVnd: 100_000,
+        baseCoins: 100,
+        bonusCoins: 5,
+        totalCoins: 105,
+        paymentMethod: 'VIETQR',
+        provider: 'SANDBOX',
+        status: DepositOrderStatus.COMPLETED,
+        providerRef: 'sbx_dep_seed01',
+        createdAt: ago(86400000 * 32),
+        completedAt: ago(86400000 * 32),
+      },
+    ];
+
+    this.payoutAccounts = [
+      {
+        id: 'pa-seed-1',
+        userId: 'user-author-1',
+        method: PayoutMethod.BANK_TRANSFER,
+        providerName: 'Vietcombank',
+        accountNumber: '1029388492',
+        accountNumberMasked: '•••••• 8492',
+        accountHolder: 'NGUYEN MINH KHOI',
+        isDefault: true,
+        deletedAt: null,
+        createdAt: ago(86400000 * 40),
+      },
+    ];
+
+    this.withdrawals = [
+      {
+        id: 'wd-seed-2',
+        userId: 'user-author-1',
+        payoutAccountId: 'pa-seed-1',
+        grossCoins: 300,
+        feePercent: 2,
+        feeCoins: 6,
+        netCoins: 294,
+        netVnd: 294_000,
+        status: WithdrawalStatus.PENDING,
+        reviewedBy: null,
+        reviewNote: null,
+        providerRef: null,
+        createdAt: ago(86400000 * 1),
+        processedAt: null,
+      },
+      {
+        id: 'wd-seed-1',
+        userId: 'user-author-1',
+        payoutAccountId: 'pa-seed-1',
+        grossCoins: 500,
+        feePercent: 3,
+        feeCoins: 15,
+        netCoins: 485,
+        netVnd: 485_000,
+        status: WithdrawalStatus.COMPLETED,
+        reviewedBy: 'user-admin',
+        reviewNote: 'Đã chuyển khoản Vietcombank đợt tháng trước',
+        providerRef: 'VCB-20261102-8812',
+        createdAt: ago(86400000 * 28),
+        processedAt: ago(86400000 * 26),
+      },
     ];
 
     this.reports = [
@@ -1162,8 +1372,12 @@ export class MockApiStore {
 
   private toUserProfile(u: InternalUser): UserProfile {
     const { password: _p, bannedReason: _br, bannedUntil: _bu, ...rest } = u;
+    const entitlements = this.getEffectiveEntitlements(u.id);
     return {
       ...rest,
+      withdrawableCoins: u.withdrawableCoins ?? 0,
+      escrowedCoins: u.escrowedCoins ?? 0,
+      subscriptionTier: entitlements.tier,
       cultivation: getCultivationInfo(u.level, u.experience),
     };
   }
@@ -1198,12 +1412,10 @@ export class MockApiStore {
   resolveUserFromToken(token?: string | null): InternalUser | null {
     if (!token) return null;
     const clean = token.replace(/^Bearer\s+/i, '').trim();
-    const uid = this.tokens.get(clean);
-    if (uid) return this.findUser(uid);
-    // Support deterministic mock token format `mock_<userId>_...` across dev reloads
-    const match = /^mock_([^_]+(?:-[^_]+)*)_/.exec(clean);
-    if (match) return this.findUser(match[1]);
-    return null;
+    if (!clean || this.revokedTokens.has(clean)) return null;
+    const verifiedUid = verifySignedToken(clean, 'mock', ACCESS_TOKEN_TTL_MS);
+    if (!verifiedUid) return null;
+    return this.findUser(verifiedUid);
   }
 
   private requireUser(token?: string | null): InternalUser {
@@ -1213,9 +1425,42 @@ export class MockApiStore {
     return u;
   }
 
+  private requireAdmin(token?: string | null): InternalUser {
+    const u = this.requireUser(token);
+    if (u.role !== UserRole.ADMIN) {
+      throw new StoreError(403, 'Chỉ quản trị viên mới có quyền thực hiện thao tác này', 'FORBIDDEN');
+    }
+    return u;
+  }
+
+  private requireStaff(token?: string | null): InternalUser {
+    const u = this.requireUser(token);
+    if (u.role !== UserRole.ADMIN && u.role !== UserRole.MODERATOR) {
+      throw new StoreError(403, 'Chỉ kiểm duyệt viên hoặc quản trị viên mới có quyền truy cập', 'FORBIDDEN');
+    }
+    return u;
+  }
+
+  private requireAuthorOrAdmin(token?: string | null): InternalUser {
+    const u = this.requireUser(token);
+    if (u.role !== UserRole.AUTHOR && u.role !== UserRole.ADMIN && u.role !== UserRole.MODERATOR) {
+      throw new StoreError(403, 'Chỉ tác giả hoặc quản trị viên mới có quyền thực hiện thao tác này', 'FORBIDDEN');
+    }
+    return u;
+  }
+
+  private assertComicOwnerOrAdmin(user: InternalUser, comic: InternalComic) {
+    if (comic.authorId !== user.id && user.role !== UserRole.ADMIN) {
+      throw new StoreError(403, 'Bạn không có quyền chỉnh sửa truyện này', 'FORBIDDEN');
+    }
+  }
+
   private issueTokens(userId: string) {
-    const accessToken = `mock_${userId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const refreshToken = `rt_${userId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const now = Date.now();
+    const accessPayload = `mock_${userId}_${now}_${crypto.randomBytes(12).toString('hex')}`;
+    const refreshPayload = `rt_${userId}_${now}_${crypto.randomBytes(12).toString('hex')}`;
+    const accessToken = `${accessPayload}.${signPayload(accessPayload)}`;
+    const refreshToken = `${refreshPayload}.${signPayload(refreshPayload)}`;
     this.tokens.set(accessToken, userId);
     this.refreshTokens.set(refreshToken, userId);
     return { accessToken, refreshToken, expiresIn: 3600 };
@@ -1314,13 +1559,15 @@ export class MockApiStore {
 
   refresh(refreshCookie?: string | null) {
     if (!refreshCookie) throw new StoreError(401, 'Chưa đăng nhập', 'NO_REFRESH_TOKEN');
-    let uid = this.refreshTokens.get(refreshCookie);
-    if (!uid) {
-      const m = /^rt_([^_]+(?:-[^_]+)*)_/.exec(refreshCookie);
-      if (m) uid = m[1];
+    if (this.revokedTokens.has(refreshCookie)) {
+      throw new StoreError(401, 'Phiên đăng nhập đã hết hạn', 'INVALID_REFRESH');
     }
+    const uid = verifySignedToken(refreshCookie, 'rt', REFRESH_TOKEN_TTL_MS);
     const user = this.findUser(uid);
     if (!user || user.isBanned) throw new StoreError(401, 'Phiên đăng nhập hết hạn', 'INVALID_REFRESH');
+    // Rotate refresh token so old cookie cannot be replayed
+    this.refreshTokens.delete(refreshCookie);
+    this.revokedTokens.add(refreshCookie);
     const tokens = this.issueTokens(user.id);
     return {
       user: this.toUserProfile(user),
@@ -1331,9 +1578,38 @@ export class MockApiStore {
   }
 
   logout(token?: string | null, refreshCookie?: string | null) {
-    if (token) this.tokens.delete(token.replace(/^Bearer\s+/i, '').trim());
-    if (refreshCookie) this.refreshTokens.delete(refreshCookie);
+    if (token) {
+      const clean = token.replace(/^Bearer\s+/i, '').trim();
+      this.tokens.delete(clean);
+      this.revokedTokens.add(clean);
+    }
+    if (refreshCookie) {
+      this.refreshTokens.delete(refreshCookie);
+      this.revokedTokens.add(refreshCookie);
+    }
     return { loggedOut: true };
+  }
+
+  changePassword(
+    token: string | null | undefined,
+    body: { currentPassword?: string; newPassword: string },
+  ) {
+    const user = this.requireUser(token);
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+    if (newPassword.length < 8) {
+      throw new StoreError(400, 'Mật khẩu mới tối thiểu 8 ký tự');
+    }
+    if (user.password && body.currentPassword !== user.password) {
+      throw new StoreError(400, 'Mật khẩu hiện tại không chính xác');
+    }
+    user.password = newPassword;
+    for (const [rt, uid] of this.refreshTokens.entries()) {
+      if (uid === user.id) {
+        this.refreshTokens.delete(rt);
+        this.revokedTokens.add(rt);
+      }
+    }
+    return { changed: true };
   }
 
   getMe(token?: string | null): UserProfile {
@@ -1731,62 +2007,118 @@ export class MockApiStore {
     };
   }
 
-  unlockChapter(chapterId: string, token?: string | null) {
+  unlockChapter(chapterId: string, token?: string | null, options?: { useFreePass?: boolean }) {
     const user = this.requireUser(token);
     const ch = this.chapters.find((x) => x.id === chapterId && !x.deletedAt);
     if (!ch) throw new StoreError(404, 'Không tìm thấy chương', 'NOT_FOUND');
-    const comic = this.comics.find((c) => c.id === ch.comicId);
+    const comic = this.comics.find((c) => c.id === ch.comicId && !c.deletedAt);
     if (!comic) throw new StoreError(404, 'Không tìm thấy truyện', 'NOT_FOUND');
 
-    if (!ch.isPremium || ch.priceCoins <= 0) return { unlocked: true, alreadyUnlocked: true };
-    if (this.unlocks.some((u) => u.userId === user.id && u.chapterId === ch.id)) {
-      return { unlocked: true, alreadyUnlocked: true };
-    }
-    if (user.coins < ch.priceCoins) {
-      throw new StoreError(400, `Số dư Xu không đủ (cần ${ch.priceCoins} Xu, hiện có ${user.coins} Xu)`, 'INSUFFICIENT_COINS');
+    const now = new Date();
+    const isScheduledFuture = Boolean(ch.scheduledAt && new Date(ch.scheduledAt) > now);
+    if (
+      comic.status === ComicStatus.DRAFT ||
+      ch.approvalStatus !== ApprovalStatus.APPROVED ||
+      comic.approvalStatus !== ApprovalStatus.APPROVED ||
+      isScheduledFuture
+    ) {
+      throw new StoreError(404, 'Chương truyện chưa được xuất bản', 'NOT_FOUND');
     }
 
-    const nowIso = new Date().toISOString();
-    user.coins -= ch.priceCoins;
+    if (!ch.isPremium || ch.priceCoins <= 0 || comic.authorId === user.id) {
+      return { unlocked: true, coinsSpent: 0, alreadyUnlocked: true };
+    }
+    if (this.unlocks.some((u) => u.userId === user.id && u.chapterId === ch.id)) {
+      return { unlocked: true, coinsSpent: 0, alreadyUnlocked: true };
+    }
+
+    const buyerEntitlements = this.getEffectiveEntitlements(user.id);
+    const authorEntitlements = this.getEffectiveEntitlements(comic.authorId);
+    const buyerSub = this.getActiveSubscriptionRecord(user.id);
+
+    const quote = calculateDiscountedChapterUnlock({
+      basePriceCoins: ch.priceCoins,
+      buyerEntitlements,
+      authorEntitlements,
+      defaultAuthorRevenuePercent: this.getConfigValue('author_revenue_percent', 70),
+      useFreePass: options?.useFreePass,
+      freeVipPassesRemaining: buyerSub?.freeVipPassesRemaining ?? 0,
+    });
+
+    if (!quote.usedFreePass && (!Number.isSafeInteger(quote.buyerCoinsToPay) || quote.buyerCoinsToPay <= 0)) {
+      return { unlocked: true, coinsSpent: 0, alreadyUnlocked: true };
+    }
+    if (!quote.usedFreePass && user.coins < quote.buyerCoinsToPay) {
+      throw new StoreError(
+        400,
+        `Số dư Xu không đủ (cần ${quote.buyerCoinsToPay} Xu, hiện có ${user.coins} Xu)`,
+        'INSUFFICIENT_COINS',
+      );
+    }
+
+    const nowIso = now.toISOString();
+    const unlockId = this.nextId('unlock');
+    if (quote.usedFreePass && buyerSub) {
+      buyerSub.freeVipPassesRemaining = Math.max(0, buyerSub.freeVipPassesRemaining - 1);
+    } else {
+      user.coins -= quote.buyerCoinsToPay;
+    }
+
     this.unlocks.unshift({
-      id: this.nextId('unlock'),
+      id: unlockId,
       userId: user.id,
       chapterId: ch.id,
-      coinsSpent: ch.priceCoins,
+      coinsSpent: quote.buyerCoinsToPay,
       createdAt: nowIso,
     });
-    this.transactions.unshift({
-      id: this.nextId('tx'),
-      userId: user.id,
-      currency: 'COIN',
-      amount: -ch.priceCoins,
-      source: 'unlock_chapter',
-      sourceId: ch.id,
-      balanceAfter: user.coins,
-      note: `Mở khóa ${comic.title} — Chương ${ch.number}`,
-      createdAt: nowIso,
-    });
+    if (quote.buyerCoinsToPay > 0) {
+      this.transactions.unshift({
+        id: this.nextId('tx'),
+        userId: user.id,
+        currency: 'COIN',
+        amount: -quote.buyerCoinsToPay,
+        source: 'unlock_chapter',
+        sourceId: ch.id,
+        balanceAfter: user.coins,
+        note:
+          quote.discountPercentApplied > 0
+            ? `Mở khóa ${comic.title} — Chương ${ch.number} (Giảm ${quote.discountPercentApplied}%)`
+            : `Mở khóa ${comic.title} — Chương ${ch.number}`,
+        createdAt: nowIso,
+      });
+    }
 
     const author = this.findUser(comic.authorId);
-    if (author && author.id !== user.id) {
-      const share = Math.round((ch.priceCoins * this.getConfigValue('author_revenue_percent', 70)) / 100);
-      if (share > 0) {
-        author.coins += share;
+    if (author && author.id !== user.id && quote.authorShareCoins > 0) {
+      const currentEarned = author.withdrawableCoins ?? 0;
+      const { nextBalance, appliedDelta } = clampSafeBalance(
+        currentEarned,
+        quote.authorShareCoins,
+        MAX_SAFE_COIN_BALANCE,
+      );
+      if (appliedDelta > 0) {
+        author.withdrawableCoins = nextBalance;
         this.transactions.unshift({
           id: this.nextId('tx'),
           userId: author.id,
           currency: 'COIN',
-          amount: share,
+          amount: appliedDelta,
           source: 'author_revenue',
-          sourceId: ch.id,
-          balanceAfter: author.coins,
-          note: `Doanh thu VIP từ ${comic.title} — Chương ${ch.number}`,
+          sourceId: unlockId,
+          balanceAfter: nextBalance,
+          note: `Doanh thu VIP từ ${comic.title} — Chương ${ch.number} (${quote.authorRevenuePercentApplied}%)`,
           createdAt: nowIso,
         });
       }
     }
 
-    return { unlocked: true, coinsSpent: ch.priceCoins, remainingCoins: user.coins };
+    return {
+      unlocked: true,
+      coinsSpent: quote.buyerCoinsToPay,
+      discountPercentApplied: quote.discountPercentApplied,
+      usedFreePass: quote.usedFreePass,
+      remainingCoins: user.coins,
+    };
   }
 
   getPurchases(token: string | null | undefined, query: URLSearchParams): PurchaseHistoryResponse {
@@ -1845,67 +2177,159 @@ export class MockApiStore {
 
   // ═══════════════════ GAMIFICATION ═══════════════════
 
-  private awardXpAndCoins(user: InternalUser, xp: number, coins: number, source: string, note: string, sourceId: string | null = null) {
+  private getQuestPeriodKey(type: QuestType, now = new Date()): string {
+    const { dailyPeriodKey, weeklyPeriodKey } = getVnPeriodKeys(now);
+    if (type === QuestType.DAILY) return dailyPeriodKey;
+    if (type === QuestType.WEEKLY) return weeklyPeriodKey;
+    return 'lifetime';
+  }
+
+  private awardXpAndCoins(
+    user: InternalUser,
+    xp: number,
+    coins: number,
+    source: string,
+    note: string,
+    sourceId: string | null = null,
+    idempotencyKey?: string,
+  ): boolean {
+    if (idempotencyKey && this.rewardIdempotencyKeys.has(idempotencyKey)) {
+      return false;
+    }
+
+    const rawXp = Number.isFinite(xp) ? Math.max(0, Math.floor(xp)) : 0;
+    const entitlements = this.getEffectiveEntitlements(user.id);
+    const safeXp = rawXp > 0 ? applyXpMultiplier(rawXp, entitlements.reader.xpMultiplier) : 0;
+    const safeCoins = Number.isFinite(coins) ? Math.max(0, Math.floor(coins)) : 0;
+    if (safeXp <= 0 && safeCoins <= 0) return false;
+
     const nowIso = new Date().toISOString();
-    if (xp > 0) {
-      user.experience += xp;
-      user.totalExperience += xp;
-      while (user.experience >= xpRequiredForLevel(user.level)) {
-        user.experience -= xpRequiredForLevel(user.level);
-        user.level += 1;
-        const lvlCoins = this.getConfigValue('coin_level_up', 15);
-        user.coins += lvlCoins;
-        this.transactions.unshift({
-          id: this.nextId('tx'),
-          userId: user.id,
-          currency: 'COIN',
-          amount: lvlCoins,
-          source: 'level_up',
-          sourceId: String(user.level),
-          balanceAfter: user.coins,
-          note: `Đột phá lên Cấp ${user.level}`,
-          createdAt: nowIso,
-        });
-      }
+    const oldLevel = user.level;
+    const progression = calculateLevelProgression({
+      level: user.level,
+      experience: user.experience,
+      totalExperience: user.totalExperience,
+      xpDelta: safeXp,
+      coinLevelUp: this.getConfigValue('coin_level_up', 15),
+    });
+
+    const primaryCoinStep = clampSafeBalance(user.coins, safeCoins, MAX_SAFE_COIN_BALANCE);
+    const levelCoinStep = clampSafeBalance(
+      primaryCoinStep.nextBalance,
+      progression.levelUpCoins,
+      MAX_SAFE_COIN_BALANCE,
+    );
+
+    user.level = progression.level;
+    user.experience = progression.experience;
+    user.totalExperience = progression.totalExperience;
+    user.coins = levelCoinStep.nextBalance;
+
+    if (idempotencyKey) {
+      this.rewardIdempotencyKeys.add(idempotencyKey);
+    }
+
+    // Log in exact chronological order (XP -> primary COIN -> level_up COIN)
+    // Because this.transactions is newest-first (unshift), earlier entries go in first
+    if (progression.appliedXpDelta > 0) {
       this.transactions.unshift({
         id: this.nextId('tx'),
         userId: user.id,
         currency: 'XP',
-        amount: xp,
+        amount: progression.appliedXpDelta,
         source,
         sourceId,
-        balanceAfter: user.totalExperience,
+        balanceAfter: progression.totalExperience,
         note,
         createdAt: nowIso,
       });
     }
-    if (coins > 0) {
-      user.coins += coins;
+
+    if (primaryCoinStep.appliedDelta > 0) {
       this.transactions.unshift({
         id: this.nextId('tx'),
         userId: user.id,
         currency: 'COIN',
-        amount: coins,
+        amount: primaryCoinStep.appliedDelta,
         source,
         sourceId,
-        balanceAfter: user.coins,
+        balanceAfter: primaryCoinStep.nextBalance,
         note,
         createdAt: nowIso,
       });
     }
+
+    if (levelCoinStep.appliedDelta > 0) {
+      this.transactions.unshift({
+        id: this.nextId('tx'),
+        userId: user.id,
+        currency: 'COIN',
+        amount: levelCoinStep.appliedDelta,
+        source: 'level_up',
+        sourceId: String(progression.level),
+        balanceAfter: levelCoinStep.nextBalance,
+        note: `Thăng cấp tu vi ${oldLevel} → ${progression.level}`,
+        createdAt: nowIso,
+      });
+    }
+
+    if (progression.level > oldLevel) {
+      this.bumpQuestProgress(user, QuestAction.REACH_LEVEL, 0);
+    }
+
+    return true;
+  }
+
+  private awardOnceWithDailyCap(
+    user: InternalUser,
+    source: DailyCappedSource,
+    targetId: string,
+    xp: number,
+    coins: number,
+    note: string,
+    questAction?: QuestAction,
+  ): boolean {
+    const idempotencyKey = `${source}:${user.id}:${targetId}`;
+    if (this.rewardIdempotencyKeys.has(idempotencyKey)) {
+      return false;
+    }
+
+    const { vnDayStartUtc } = getVnPeriodKeys();
+    const vnStartMs = vnDayStartUtc.getTime();
+    const todayCount = this.transactions.filter(
+      (t) =>
+        t.userId === user.id &&
+        t.source === source &&
+        t.currency === 'XP' &&
+        new Date(t.createdAt).getTime() >= vnStartMs,
+    ).length;
+    if (todayCount >= DAILY_REWARD_CAPS[source]) {
+      return false;
+    }
+
+    const awarded = this.awardXpAndCoins(user, xp, coins, source, note, targetId, idempotencyKey);
+    if (awarded && questAction) {
+      this.bumpQuestProgress(user, questAction, 1);
+    }
+    return awarded;
   }
 
   private bumpQuestProgress(user: InternalUser, action: QuestAction, delta = 1) {
+    const now = new Date();
     for (const q of this.quests) {
       if (q.action !== action) continue;
-      let prog = this.questProgress.find((p) => p.userId === user.id && p.questId === q.id);
+      const periodKey = this.getQuestPeriodKey(q.type, now);
+      let prog = this.questProgress.find(
+        (p) => p.userId === user.id && p.questId === q.id && p.periodKey === periodKey,
+      );
       if (!prog) {
-        prog = { userId: user.id, questId: q.id, progress: 0, isCompleted: false, claimedAt: null };
+        prog = { userId: user.id, questId: q.id, periodKey, progress: 0, isCompleted: false, claimedAt: null };
         this.questProgress.push(prog);
       }
+      if (prog.claimedAt) continue;
       if (q.action === QuestAction.REACH_LEVEL) {
-        prog.progress = Math.min(q.targetCount, user.level);
-      } else {
+        prog.progress = Math.max(prog.progress, Math.min(q.targetCount, user.level));
+      } else if (delta > 0) {
         prog.progress = Math.min(q.targetCount, prog.progress + delta);
       }
       if (prog.progress >= q.targetCount) prog.isCompleted = true;
@@ -1913,8 +2337,14 @@ export class MockApiStore {
   }
 
   private buildQuestsForUser(user?: InternalUser | null): QuestItem[] {
+    const now = new Date();
     return this.quests.map((q) => {
-      const prog = user ? this.questProgress.find((p) => p.userId === user.id && p.questId === q.id) : null;
+      const periodKey = this.getQuestPeriodKey(q.type, now);
+      const prog = user
+        ? this.questProgress.find(
+            (p) => p.userId === user.id && p.questId === q.id && p.periodKey === periodKey,
+          )
+        : null;
       const progress =
         q.action === QuestAction.REACH_LEVEL && user
           ? Math.min(q.targetCount, user.level)
@@ -1935,7 +2365,9 @@ export class MockApiStore {
 
   getMyCultivation(token?: string | null) {
     const user = this.requireUser(token);
-    const checkedInToday = isSameUtcDate(user.lastStreakDate, new Date());
+    const { dateStr, yesterdayStr } = getVnPeriodKeys();
+    const lastDateStr = user.lastStreakDate ? getVnPeriodKeys(new Date(user.lastStreakDate)).dateStr : null;
+    const isActiveStreak = lastDateStr === dateStr || lastDateStr === yesterdayStr;
     return {
       profile: {
         displayName: user.displayName,
@@ -1943,9 +2375,9 @@ export class MockApiStore {
         experience: user.experience,
         totalExperience: user.totalExperience,
         level: user.level,
-        loginStreak: user.loginStreak,
+        loginStreak: isActiveStreak ? user.loginStreak : 0,
         chaptersReadCount: user.chaptersReadCount,
-        checkedInToday,
+        checkedInToday: lastDateStr === dateStr,
       },
       quests: this.buildQuestsForUser(user),
       recentTransactions: this.transactions.filter((t) => t.userId === user.id).slice(0, 15),
@@ -1956,26 +2388,60 @@ export class MockApiStore {
   checkIn(token?: string | null) {
     const user = this.requireUser(token);
     const now = new Date();
-    if (isSameUtcDate(user.lastStreakDate, now)) {
-      return { alreadyCheckedIn: true, xpEarned: 0, coinsEarned: 0, loginStreak: user.loginStreak };
+    const calc = calculateDailyCheckIn({
+      lastStreakDate: user.lastStreakDate,
+      currentStreak: user.loginStreak,
+      now,
+      baseXp: this.getConfigValue('xp_daily_login', 15),
+      baseCoins: this.getConfigValue('coin_daily_login', 5),
+      streakBonusXp: this.getConfigValue('xp_streak_bonus', 5),
+      milestoneBonusCoins: this.getConfigValue('coin_streak_7_bonus', 25),
+      maxStreakDays: this.getConfigValue('streak_max_days', 7),
+    });
+
+    if (calc.alreadyCheckedIn) {
+      return {
+        alreadyCheckedIn: true,
+        xpEarned: 0,
+        coinsEarned: 0,
+        streak: calc.streak,
+        loginStreak: calc.streak,
+      };
     }
-    const maxStreak = this.getConfigValue('streak_max_days', 7);
-    const nextStreak = (user.loginStreak % maxStreak) + 1;
-    user.loginStreak = nextStreak;
-    user.longestStreak = Math.max(user.longestStreak, nextStreak);
+
+    const idempotencyKey = `daily_login:${user.id}:${calc.dateStr}`;
+    if (this.rewardIdempotencyKeys.has(idempotencyKey)) {
+      return {
+        alreadyCheckedIn: true,
+        xpEarned: 0,
+        coinsEarned: 0,
+        streak: user.loginStreak,
+        loginStreak: user.loginStreak,
+      };
+    }
+
+    user.loginStreak = calc.streak;
+    user.longestStreak = Math.max(user.longestStreak, calc.streak);
     user.lastStreakDate = now.toISOString();
 
-    const xpEarned =
-      this.getConfigValue('xp_daily_login', 15) +
-      (nextStreak - 1) * this.getConfigValue('xp_streak_bonus', 5);
-    const coinsEarned =
-      this.getConfigValue('coin_daily_login', 5) +
-      (nextStreak === maxStreak ? this.getConfigValue('coin_streak_7_bonus', 25) : 0);
-
-    this.awardXpAndCoins(user, xpEarned, coinsEarned, 'daily_checkin', `Điểm danh chuỗi ${nextStreak} ngày`);
+    this.awardXpAndCoins(
+      user,
+      calc.xpEarned,
+      calc.coinsEarned,
+      'daily_login',
+      `Điểm danh ngày ${calc.dateStr} (Chuỗi ${calc.streak} ngày)`,
+      calc.dateStr,
+      idempotencyKey,
+    );
     this.bumpQuestProgress(user, QuestAction.DAILY_CHECK_IN, 1);
 
-    return { alreadyCheckedIn: false, xpEarned, coinsEarned, loginStreak: nextStreak };
+    return {
+      alreadyCheckedIn: false,
+      xpEarned: calc.xpEarned,
+      coinsEarned: calc.coinsEarned,
+      streak: calc.streak,
+      loginStreak: calc.streak,
+    };
   }
 
   claimQuest(questId: string, token?: string | null) {
@@ -1983,7 +2449,10 @@ export class MockApiStore {
     const q = this.quests.find((x) => x.id === questId);
     if (!q) throw new StoreError(404, 'Không tìm thấy nhiệm vụ', 'NOT_FOUND');
 
-    let prog = this.questProgress.find((p) => p.userId === user.id && p.questId === q.id);
+    const periodKey = this.getQuestPeriodKey(q.type);
+    let prog = this.questProgress.find(
+      (p) => p.userId === user.id && p.questId === q.id && p.periodKey === periodKey,
+    );
     const effectiveProgress =
       q.action === QuestAction.REACH_LEVEL ? Math.min(q.targetCount, user.level) : prog?.progress ?? 0;
     if (effectiveProgress < q.targetCount) {
@@ -1993,11 +2462,26 @@ export class MockApiStore {
       throw new StoreError(400, 'Bạn đã nhận thưởng nhiệm vụ này rồi');
     }
     if (!prog) {
-      prog = { userId: user.id, questId: q.id, progress: effectiveProgress, isCompleted: true, claimedAt: null };
+      prog = {
+        userId: user.id,
+        questId: q.id,
+        periodKey,
+        progress: effectiveProgress,
+        isCompleted: true,
+        claimedAt: null,
+      };
       this.questProgress.push(prog);
     }
     prog.claimedAt = new Date().toISOString();
-    this.awardXpAndCoins(user, q.rewardXp, q.rewardCoins, 'quest_claim', `Thưởng nhiệm vụ: ${q.title}`, q.id);
+    this.awardXpAndCoins(
+      user,
+      q.rewardXp,
+      q.rewardCoins,
+      'quest_claim',
+      `Thưởng nhiệm vụ: ${q.title}`,
+      `${q.code}:${periodKey}`,
+      `quest_claim:${user.id}:${q.code}:${periodKey}`,
+    );
     return { rewardXp: q.rewardXp, rewardCoins: q.rewardCoins };
   }
 
@@ -2106,12 +2590,28 @@ export class MockApiStore {
     if (!content) throw new StoreError(400, 'Nội dung bình luận không được để trống');
 
     let comicId = body.comicId;
-    if (!comicId && body.chapterId) {
-      comicId = this.chapters.find((c) => c.id === body.chapterId)?.comicId;
+    let chapter: InternalChapter | undefined;
+    if (body.chapterId) {
+      chapter = this.chapters.find((c) => c.id === body.chapterId && !c.deletedAt);
+      if (!chapter) throw new StoreError(404, 'Không tìm thấy chương truyện', 'NOT_FOUND');
+      comicId = comicId || chapter.comicId;
     }
     if (!comicId) throw new StoreError(400, 'Thiếu comicId');
 
-    const nowIso = new Date().toISOString();
+    const comic = this.comics.find((c) => c.id === comicId && !c.deletedAt);
+    if (!comic) throw new StoreError(404, 'Không tìm thấy truyện', 'NOT_FOUND');
+
+    if (chapter && chapter.isPremium && chapter.priceCoins > 0) {
+      const isStaff = user.role === UserRole.ADMIN || user.role === UserRole.MODERATOR;
+      const isAuthor = comic.authorId === user.id;
+      const unlocked = this.unlocks.some((u) => u.userId === user.id && u.chapterId === chapter.id);
+      if (!isStaff && !isAuthor && !unlocked) {
+        throw new StoreError(403, 'Vui lòng mở khóa chương để bình luận', 'FORBIDDEN');
+      }
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const cm: InternalComment = {
       id: this.nextId('cmt'),
       userId: user.id,
@@ -2128,8 +2628,25 @@ export class MockApiStore {
       deletedAt: null,
     };
     this.comments.unshift(cm);
-    this.awardXpAndCoins(user, this.getConfigValue('xp_comment', 5), 0, 'comment_reward', 'Bình luận truyện', cm.id);
-    this.bumpQuestProgress(user, QuestAction.POST_COMMENT, 1);
+
+    if (comic.authorId !== user.id && isEligibleForCommentReward(content)) {
+      const lastReward = this.lastCommentRewardAt.get(user.id) ?? 0;
+      if (nowMs - lastReward >= 15_000) {
+        const awarded = this.awardOnceWithDailyCap(
+          user,
+          'comment',
+          cm.id,
+          this.getConfigValue('xp_comment', 5),
+          0,
+          'Đóng góp bình luận',
+          QuestAction.POST_COMMENT,
+        );
+        if (awarded) {
+          this.lastCommentRewardAt.set(user.id, nowMs);
+        }
+      }
+    }
+
     return this.toCommentItem(cm, user);
   }
 
@@ -2195,6 +2712,9 @@ export class MockApiStore {
 
   upsertRating(comicId: string, token: string | null | undefined, body: { score: number; review?: string }) {
     const user = this.requireUser(token);
+    const comic = this.comics.find((c) => c.id === comicId && !c.deletedAt);
+    if (!comic) throw new StoreError(404, 'Không tìm thấy truyện', 'NOT_FOUND');
+
     const score = Math.min(5, Math.max(1, Math.round(Number(body.score) || 5)));
     const nowIso = new Date().toISOString();
     let existing = this.ratings.find((r) => r.userId === user.id && r.comicId === comicId);
@@ -2215,15 +2735,17 @@ export class MockApiStore {
         updatedAt: nowIso,
       };
       this.ratings.unshift(existing);
-      this.awardXpAndCoins(
-        user,
-        this.getConfigValue('xp_rate', 15),
-        this.getConfigValue('coin_rate', 5),
-        'rating_reward',
-        'Đánh giá bộ truyện',
-        comicId,
-      );
-      this.bumpQuestProgress(user, QuestAction.RATE_COMIC, 1);
+      if (comic.authorId !== user.id) {
+        this.awardOnceWithDailyCap(
+          user,
+          'rate',
+          comicId,
+          this.getConfigValue('xp_rate', 15),
+          this.getConfigValue('coin_rate', 5),
+          'Đánh giá bộ truyện',
+          QuestAction.RATE_COMIC,
+        );
+      }
     }
     return existing;
   }
@@ -2291,6 +2813,9 @@ export class MockApiStore {
     body: { status?: ReadingListStatus; isFavorite?: boolean; notifyUpdate?: boolean },
   ) {
     const user = this.requireUser(token);
+    const comic = this.comics.find((c) => c.id === comicId && !c.deletedAt);
+    if (!comic) throw new StoreError(404, 'Không tìm thấy truyện', 'NOT_FOUND');
+
     const nowIso = new Date().toISOString();
     let bm = this.bookmarks.find((b) => b.userId === user.id && b.comicId === comicId);
     if (bm) {
@@ -2312,8 +2837,17 @@ export class MockApiStore {
         updatedAt: nowIso,
       };
       this.bookmarks.unshift(bm);
-      this.awardXpAndCoins(user, this.getConfigValue('xp_bookmark', 5), 0, 'bookmark', 'Lưu truyện vào tủ sách', comicId);
-      this.bumpQuestProgress(user, QuestAction.ADD_BOOKMARK, 1);
+      if (comic.authorId !== user.id) {
+        this.awardOnceWithDailyCap(
+          user,
+          'bookmark',
+          comicId,
+          this.getConfigValue('xp_bookmark', 5),
+          0,
+          'Lưu truyện vào tủ sách',
+          QuestAction.ADD_BOOKMARK,
+        );
+      }
     }
     return bm;
   }
@@ -2366,17 +2900,43 @@ export class MockApiStore {
     body: { comicId: string; chapterId: string; lastPage?: number; totalPages?: number; readingTimeSeconds?: number },
   ) {
     const user = this.requireUser(token);
-    const nowIso = new Date().toISOString();
+    const chapter = this.chapters.find((ch) => ch.id === body.chapterId && !ch.deletedAt);
+    const comic = chapter ? this.comics.find((c) => c.id === chapter.comicId && !c.deletedAt) : null;
+    const now = new Date();
+    if (
+      !chapter ||
+      !comic ||
+      chapter.comicId !== body.comicId ||
+      chapter.approvalStatus !== ApprovalStatus.APPROVED ||
+      comic.approvalStatus !== ApprovalStatus.APPROVED ||
+      comic.status === ComicStatus.DRAFT ||
+      (chapter.scheduledAt && new Date(chapter.scheduledAt) > now)
+    ) {
+      throw new StoreError(404, 'Không tìm thấy chương truyện hợp lệ', 'NOT_FOUND');
+    }
+
+    const isOwnComic = comic.authorId === user.id;
+    if (chapter.isPremium && chapter.priceCoins > 0 && !isOwnComic) {
+      const unlocked = this.unlocks.some((u) => u.userId === user.id && u.chapterId === chapter.id);
+      if (!unlocked) {
+        throw new StoreError(403, 'Chương này chưa được mở khóa', 'FORBIDDEN');
+      }
+    }
+
+    const nowIso = now.toISOString();
     const existing = this.history.find((h) => h.userId === user.id && h.chapterId === body.chapterId);
-    const totalPages = body.totalPages || 6;
-    const lastPage = Math.max(1, body.lastPage || 1);
+    const totalPages = Math.max(1, chapter.pages.length || Number(body.totalPages) || 6);
+    const lastPage = Math.min(totalPages, Math.max(1, Math.floor(Number(body.lastPage) || 1)));
+    const readingTimeDelta = Math.min(86400, Math.max(0, Math.floor(Number(body.readingTimeSeconds) || 0)));
     const isCompleted = lastPage >= totalPages;
 
+    let effectiveCompleted = isCompleted;
     if (existing) {
       existing.lastPage = lastPage;
       existing.totalPages = totalPages;
       existing.isCompleted = existing.isCompleted || isCompleted;
-      existing.readingTimeSeconds += body.readingTimeSeconds || 0;
+      effectiveCompleted = existing.isCompleted;
+      existing.readingTimeSeconds += readingTimeDelta;
       existing.readAt = nowIso;
     } else {
       this.history.unshift({
@@ -2387,20 +2947,33 @@ export class MockApiStore {
         lastPage,
         totalPages,
         isCompleted,
-        readingTimeSeconds: body.readingTimeSeconds || 10,
+        readingTimeSeconds: readingTimeDelta || 10,
         readAt: nowIso,
       });
-      user.chaptersReadCount += 1;
-      this.awardXpAndCoins(
+    }
+
+    if (
+      isEligibleForReadReward({
+        lastPage,
+        totalPages,
+        isCompleted: effectiveCompleted,
+        isOwnComic,
+      })
+    ) {
+      const awarded = this.awardOnceWithDailyCap(
         user,
+        'read_chapter',
+        body.chapterId,
         this.getConfigValue('xp_read_chapter', 10),
         this.getConfigValue('coin_read_chapter', 2),
-        'read_chapter',
         'Đọc chương truyện mới',
-        body.chapterId,
+        QuestAction.READ_CHAPTERS,
       );
-      this.bumpQuestProgress(user, QuestAction.READ_CHAPTERS, 1);
+      if (awarded) {
+        user.chaptersReadCount += 1;
+      }
     }
+
     return { saved: true };
   }
 
@@ -2679,16 +3252,125 @@ export class MockApiStore {
     if (body.displayName?.trim()) user.displayName = body.displayName.trim();
     if (body.bio !== undefined) user.bio = body.bio;
     if (body.socialLinks) user.socialLinks = body.socialLinks;
-    if (typeof body.bannerPosition === 'number') user.bannerPosition = body.bannerPosition;
+    if (typeof body.bannerPosition === 'number' && Number.isFinite(body.bannerPosition)) {
+      user.bannerPosition = Math.round(Math.max(0, Math.min(100, body.bannerPosition)));
+    }
     return this.toUserProfile(user);
+  }
+
+  updateBannerPosition(token: string | null | undefined, position: number) {
+    const user = this.requireUser(token);
+    if (!Number.isFinite(position)) {
+      throw new StoreError(400, 'Vị trí ảnh bìa không hợp lệ');
+    }
+    user.bannerPosition = Math.round(Math.max(0, Math.min(100, position)));
+    return { bannerPosition: user.bannerPosition };
+  }
+
+  removeBanner(token?: string | null) {
+    const user = this.requireUser(token);
+    user.bannerUrl = null;
+    user.bannerPosition = 50;
+    return { removed: true, bannerUrl: null, bannerPosition: 50 };
+  }
+
+  uploadUserAvatar(token: string | null | undefined, imageUrl: string) {
+    const user = this.requireUser(token);
+    user.avatarUrl = imageUrl;
+    return { url: imageUrl };
+  }
+
+  uploadUserBanner(token: string | null | undefined, imageUrl: string) {
+    const user = this.requireUser(token);
+    user.bannerUrl = imageUrl;
+    user.bannerPosition = 50;
+    return { url: imageUrl, position: user.bannerPosition };
+  }
+
+  uploadComicImage(
+    comicId: string,
+    kind: 'cover' | 'banner',
+    token: string | null | undefined,
+    imageUrl: string,
+  ) {
+    const user = this.requireUser(token);
+    const comic = this.comics.find((c) => c.id === comicId && !c.deletedAt);
+    if (!comic) throw new StoreError(404, 'Không tìm thấy truyện');
+    if (
+      comic.authorId !== user.id &&
+      user.role !== UserRole.ADMIN &&
+      user.role !== UserRole.MODERATOR
+    ) {
+      throw new StoreError(403, 'Bạn không có quyền cập nhật ảnh cho truyện này', 'FORBIDDEN');
+    }
+    if (kind === 'cover') {
+      comic.coverUrl = imageUrl;
+    } else {
+      comic.bannerUrl = imageUrl;
+    }
+    comic.updatedAt = new Date().toISOString();
+    return { url: imageUrl };
+  }
+
+  uploadChapterPages(
+    chapterId: string,
+    token: string | null | undefined,
+    imageUrls: string[],
+    append: boolean,
+  ) {
+    const user = this.requireUser(token);
+    const ch = this.chapters.find((x) => x.id === chapterId && !x.deletedAt);
+    if (!ch) throw new StoreError(404, 'Không tìm thấy chương');
+    const comic = this.comics.find((c) => c.id === ch.comicId && !c.deletedAt);
+    if (
+      comic &&
+      comic.authorId !== user.id &&
+      user.role !== UserRole.ADMIN &&
+      user.role !== UserRole.MODERATOR
+    ) {
+      throw new StoreError(403, 'Bạn không có quyền cập nhật trang cho chương này', 'FORBIDDEN');
+    }
+    if (!imageUrls.length) {
+      throw new StoreError(400, 'Vui lòng chọn ít nhất một trang ảnh');
+    }
+    const basePages = append ? [...ch.pages] : [];
+    const created = imageUrls.map((url, idx) => ({
+      id: this.nextId('pg'),
+      pageNumber: basePages.length + idx + 1,
+      imageUrl: url,
+      thumbnailUrl: url,
+      width: 900,
+      height: 1350,
+    }));
+    ch.pages = [...basePages, ...created].map((p, idx) => ({
+      ...p,
+      pageNumber: idx + 1,
+    }));
+    ch.updatedAt = new Date().toISOString();
+    return { pages: ch.pages, totalPages: ch.pages.length };
+  }
+
+  uploadNewsAsset(token: string | null | undefined, imageUrl: string) {
+    this.requireUser(token);
+    return { url: imageUrl };
   }
 
   followUser(targetId: string, token?: string | null) {
     const user = this.requireUser(token);
     if (user.id === targetId) throw new StoreError(400, 'Không thể tự theo dõi chính mình');
+    const target = this.findUser(targetId);
+    if (!target) throw new StoreError(404, 'Không tìm thấy người dùng', 'NOT_FOUND');
     if (!this.follows.some((f) => f.followerId === user.id && f.followingId === targetId)) {
       this.follows.push({ followerId: user.id, followingId: targetId });
-      this.bumpQuestProgress(user, QuestAction.FOLLOW_AUTHOR, 1);
+      this.awardOnceWithDailyCap(
+        user,
+        'follow',
+        targetId,
+        this.getConfigValue('xp_follow', 5),
+        0,
+        'Theo dõi thành viên',
+        QuestAction.FOLLOW_AUTHOR,
+      );
     }
     return { following: true };
   }
@@ -2776,7 +3458,7 @@ export class MockApiStore {
   }
 
   createComic(token: string | null | undefined, body: Partial<InternalComic> & { title: string; genreIds?: string[] }) {
-    const user = this.requireUser(token);
+    const user = this.requireAuthorOrAdmin(token);
     const title = (body.title || '').trim();
     if (!title) throw new StoreError(400, 'Vui lòng nhập tên truyện');
     const nowIso = new Date().toISOString();
@@ -2819,9 +3501,10 @@ export class MockApiStore {
   }
 
   updateComic(comicId: string, token: string | null | undefined, body: Record<string, unknown>) {
-    this.requireUser(token);
+    const user = this.requireAuthorOrAdmin(token);
     const comic = this.comics.find((c) => c.id === comicId && !c.deletedAt);
     if (!comic) throw new StoreError(404, 'Không tìm thấy truyện');
+    this.assertComicOwnerOrAdmin(user, comic);
     if (typeof body.title === 'string' && body.title.trim()) comic.title = body.title.trim();
     if (Array.isArray(body.alternativeTitles)) comic.alternativeTitles = body.alternativeTitles as string[];
     if (typeof body.description === 'string') comic.description = body.description;
@@ -2841,9 +3524,10 @@ export class MockApiStore {
   }
 
   publishComic(comicId: string, token?: string | null) {
-    const user = this.requireUser(token);
+    const user = this.requireAuthorOrAdmin(token);
     const comic = this.comics.find((c) => c.id === comicId && !c.deletedAt);
     if (!comic) throw new StoreError(404, 'Không tìm thấy truyện');
+    this.assertComicOwnerOrAdmin(user, comic);
     const autoApproved = user.isTrusted || user.role === UserRole.ADMIN;
     comic.approvalStatus = autoApproved ? ApprovalStatus.APPROVED : ApprovalStatus.PENDING_APPROVAL;
     if (autoApproved && !comic.publishedAt) comic.publishedAt = new Date().toISOString();
@@ -2852,9 +3536,11 @@ export class MockApiStore {
   }
 
   deleteComic(comicId: string, token?: string | null) {
-    this.requireUser(token);
+    const user = this.requireAuthorOrAdmin(token);
     const comic = this.comics.find((c) => c.id === comicId && !c.deletedAt);
-    if (comic) comic.deletedAt = new Date().toISOString();
+    if (!comic) throw new StoreError(404, 'Không tìm thấy truyện');
+    this.assertComicOwnerOrAdmin(user, comic);
+    comic.deletedAt = new Date().toISOString();
     this.recomputeGenreCounts();
     return { deleted: true };
   }
@@ -2864,7 +3550,17 @@ export class MockApiStore {
     token: string | null | undefined,
     body: { number: number; title?: string; isPremium?: boolean; priceCoins?: number },
   ) {
-    this.requireUser(token);
+    const user = this.requireAuthorOrAdmin(token);
+    const comic = this.comics.find((c) => c.id === comicId && !c.deletedAt);
+    if (!comic) throw new StoreError(404, 'Không tìm thấy truyện');
+    this.assertComicOwnerOrAdmin(user, comic);
+
+    const isPremium = Boolean(body.isPremium);
+    const priceValidation = validateChapterPrice(isPremium, isPremium ? (body.priceCoins ?? 10) : 0);
+    if (!priceValidation.valid) {
+      throw new StoreError(400, priceValidation.error);
+    }
+
     const nowIso = new Date().toISOString();
     const id = this.nextId('ch');
     const ch: InternalChapter = {
@@ -2872,8 +3568,8 @@ export class MockApiStore {
       comicId,
       number: Number(body.number) || 1,
       title: body.title || null,
-      isPremium: Boolean(body.isPremium),
-      priceCoins: body.isPremium ? Number(body.priceCoins) || 10 : 0,
+      isPremium,
+      priceCoins: priceValidation.priceCoins,
       views: 0,
       approvalStatus: ApprovalStatus.DRAFT,
       rejectionReason: null,
@@ -2896,41 +3592,72 @@ export class MockApiStore {
   }
 
   updateChapter(chapterId: string, token: string | null | undefined, body: { title?: string; isPremium?: boolean; priceCoins?: number }) {
-    this.requireUser(token);
+    const user = this.requireAuthorOrAdmin(token);
     const ch = this.chapters.find((x) => x.id === chapterId && !x.deletedAt);
     if (!ch) throw new StoreError(404, 'Không tìm thấy chương');
+    const comic = this.comics.find((c) => c.id === ch.comicId && !c.deletedAt);
+    if (!comic) throw new StoreError(404, 'Không tìm thấy truyện');
+    this.assertComicOwnerOrAdmin(user, comic);
+
+    const nextIsPremium = typeof body.isPremium === 'boolean' ? body.isPremium : ch.isPremium;
+    const rawNextPrice = body.priceCoins !== undefined ? body.priceCoins : (nextIsPremium ? ch.priceCoins || 10 : 0);
+    const priceValidation = validateChapterPrice(nextIsPremium, rawNextPrice);
+    if (!priceValidation.valid) {
+      throw new StoreError(400, priceValidation.error);
+    }
+
+    if (user.role !== UserRole.ADMIN) {
+      const unlockCount = this.unlocks.filter((u) => u.chapterId === ch.id).length;
+      if (unlockCount > 0) {
+        if ((!ch.isPremium || ch.priceCoins === 0) && nextIsPremium) {
+          throw new StoreError(403, 'Không thể bật thu phí cho chương đã có độc giả mở khóa', 'FORBIDDEN');
+        }
+        if (priceValidation.priceCoins > ch.priceCoins) {
+          throw new StoreError(403, 'Không thể tăng giá Xu cho chương đã có độc giả mở khóa', 'FORBIDDEN');
+        }
+      }
+    }
+
     if (body.title !== undefined) ch.title = body.title || null;
-    if (typeof body.isPremium === 'boolean') ch.isPremium = body.isPremium;
-    if (typeof body.priceCoins === 'number') ch.priceCoins = body.priceCoins;
+    ch.isPremium = nextIsPremium;
+    ch.priceCoins = priceValidation.priceCoins;
     ch.updatedAt = new Date().toISOString();
     return this.toChapterSummary(ch);
   }
 
   publishChapter(chapterId: string, token?: string | null) {
-    const user = this.requireUser(token);
+    const user = this.requireAuthorOrAdmin(token);
     const ch = this.chapters.find((x) => x.id === chapterId && !x.deletedAt);
     if (!ch) throw new StoreError(404, 'Không tìm thấy chương');
+    const comic = this.comics.find((c) => c.id === ch.comicId && !c.deletedAt);
+    if (!comic) throw new StoreError(404, 'Không tìm thấy truyện');
+    this.assertComicOwnerOrAdmin(user, comic);
+
     const autoApproved = user.isTrusted || user.role === UserRole.ADMIN;
     ch.approvalStatus = autoApproved ? ApprovalStatus.APPROVED : ApprovalStatus.PENDING_APPROVAL;
     if (autoApproved) {
       ch.publishedAt = new Date().toISOString();
-      const comic = this.comics.find((c) => c.id === ch.comicId);
-      if (comic) comic.lastChapterAt = ch.publishedAt;
+      comic.lastChapterAt = ch.publishedAt;
     }
     return { autoApproved };
   }
 
   deleteChapter(chapterId: string, token?: string | null) {
-    this.requireUser(token);
-    const ch = this.chapters.find((x) => x.id === chapterId);
-    if (ch) ch.deletedAt = new Date().toISOString();
+    const user = this.requireAuthorOrAdmin(token);
+    const ch = this.chapters.find((x) => x.id === chapterId && !x.deletedAt);
+    if (!ch) throw new StoreError(404, 'Không tìm thấy chương');
+    const comic = this.comics.find((c) => c.id === ch.comicId);
+    if (comic) this.assertComicOwnerOrAdmin(user, comic);
+    ch.deletedAt = new Date().toISOString();
     return { deleted: true };
   }
 
   reorderPages(chapterId: string, token: string | null | undefined, orders: Array<{ pageId: string; newOrder: number }>) {
-    this.requireUser(token);
-    const ch = this.chapters.find((x) => x.id === chapterId);
+    const user = this.requireAuthorOrAdmin(token);
+    const ch = this.chapters.find((x) => x.id === chapterId && !x.deletedAt);
     if (!ch) throw new StoreError(404, 'Không tìm thấy chương');
+    const comic = this.comics.find((c) => c.id === ch.comicId);
+    if (comic) this.assertComicOwnerOrAdmin(user, comic);
     const map = new Map(orders.map((o) => [o.pageId, o.newOrder]));
     ch.pages = ch.pages
       .map((p) => ({ ...p, pageNumber: map.get(p.id) ?? p.pageNumber }))
@@ -2939,18 +3666,19 @@ export class MockApiStore {
   }
 
   deletePage(chapterId: string, pageId: string, token?: string | null) {
-    this.requireUser(token);
-    const ch = this.chapters.find((x) => x.id === chapterId);
-    if (ch) {
-      ch.pages = ch.pages
-        .filter((p) => p.id !== pageId)
-        .map((p, idx) => ({ ...p, pageNumber: idx + 1 }));
-    }
+    const user = this.requireAuthorOrAdmin(token);
+    const ch = this.chapters.find((x) => x.id === chapterId && !x.deletedAt);
+    if (!ch) throw new StoreError(404, 'Không tìm thấy chương');
+    const comic = this.comics.find((c) => c.id === ch.comicId);
+    if (comic) this.assertComicOwnerOrAdmin(user, comic);
+    ch.pages = ch.pages
+      .filter((p) => p.id !== pageId)
+      .map((p, idx) => ({ ...p, pageNumber: idx + 1 }));
     return { deleted: true };
   }
 
   createNews(token: string | null | undefined, body: Partial<NewsItem> & { title: string; content: string }) {
-    const user = this.requireUser(token);
+    const user = this.requireAuthorOrAdmin(token);
     const nowIso = new Date().toISOString();
     const autoApproved = user.isTrusted || user.role === UserRole.ADMIN;
     const item: InternalNews = {
@@ -2964,7 +3692,7 @@ export class MockApiStore {
       category: body.category || NewsCategory.ANNOUNCEMENT,
       tags: body.tags || [],
       readTimeMinutes: Math.max(1, Math.ceil((body.content || '').split(/\s+/).length / 180)),
-      isPinned: Boolean(body.isPinned),
+      isPinned: user.role === UserRole.ADMIN ? Boolean(body.isPinned) : false,
       isPublished: autoApproved,
       approvalStatus: autoApproved ? ApprovalStatus.APPROVED : ApprovalStatus.PENDING_APPROVAL,
       rejectionReason: null,
@@ -2981,9 +3709,12 @@ export class MockApiStore {
   }
 
   updateNews(id: string, token: string | null | undefined, body: Partial<NewsItem>) {
-    const user = this.requireUser(token);
+    const user = this.requireAuthorOrAdmin(token);
     const item = this.news.find((n) => n.id === id && !n.deletedAt);
     if (!item) throw new StoreError(404, 'Không tìm thấy bài viết');
+    if (item.authorId !== user.id && user.role !== UserRole.ADMIN) {
+      throw new StoreError(403, 'Bạn không có quyền chỉnh sửa bài viết này', 'FORBIDDEN');
+    }
     if (body.title) item.title = body.title.trim();
     if (body.excerpt !== undefined) item.excerpt = body.excerpt;
     if (body.content !== undefined) item.content = body.content;
@@ -2995,14 +3726,18 @@ export class MockApiStore {
   }
 
   deleteNews(id: string, token?: string | null) {
-    this.requireUser(token);
-    const item = this.news.find((n) => n.id === id);
-    if (item) item.deletedAt = new Date().toISOString();
+    const user = this.requireAuthorOrAdmin(token);
+    const item = this.news.find((n) => n.id === id && !n.deletedAt);
+    if (!item) throw new StoreError(404, 'Không tìm thấy bài viết');
+    if (item.authorId !== user.id && user.role !== UserRole.ADMIN) {
+      throw new StoreError(403, 'Bạn không có quyền xóa bài viết này', 'FORBIDDEN');
+    }
+    item.deletedAt = new Date().toISOString();
     return { deleted: true };
   }
 
   getModerationPending(token?: string | null): ModerationItem[] {
-    this.requireUser(token);
+    this.requireStaff(token);
     const items: ModerationItem[] = [];
     for (const c of this.comics.filter((x) => !x.deletedAt && x.approvalStatus === ApprovalStatus.PENDING_APPROVAL)) {
       const a = this.findUser(c.authorId) || this.users[0];
@@ -3020,7 +3755,7 @@ export class MockApiStore {
   }
 
   moderateItem(targetType: string, targetId: string, action: 'approve' | 'reject', token: string | null | undefined, reason?: string) {
-    const mod = this.requireUser(token);
+    const mod = this.requireStaff(token);
     let title = targetId;
     const status = action === 'approve' ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED;
     if (targetType === ModerationTargetType.COMIC) {
@@ -3062,7 +3797,7 @@ export class MockApiStore {
   }
 
   getModerationLogs(token?: string | null) {
-    this.requireUser(token);
+    this.requireStaff(token);
     return this.moderationLogs.map((l) => ({
       ...l,
       moderator: { displayName: this.findUser(l.moderatorId)?.displayName || 'Admin' },
@@ -3070,7 +3805,7 @@ export class MockApiStore {
   }
 
   getReports(token: string | null | undefined, query: URLSearchParams): { data: ReportItem[]; meta: ReportListMeta } {
-    this.requireUser(token);
+    this.requireStaff(token);
     const status = query.get('status');
     const targetType = query.get('targetType');
     const filtered = this.reports.filter(
@@ -3145,7 +3880,7 @@ export class MockApiStore {
   }
 
   resolveReport(id: string, token: string | null | undefined, body: { status: ReportStatus; action?: ReportResolutionAction; resolutionNote?: string }) {
-    const mod = this.requireUser(token);
+    const mod = this.requireStaff(token);
     const rep = this.reports.find((r) => r.id === id);
     if (!rep) throw new StoreError(404, 'Không tìm thấy báo cáo');
     rep.status = body.status;
@@ -3157,7 +3892,7 @@ export class MockApiStore {
   }
 
   getAdminOverview(token?: string | null) {
-    this.requireUser(token);
+    this.requireAdmin(token);
     return {
       totalUsers: this.users.length,
       totalComics: this.comics.filter((c) => !c.deletedAt).length,
@@ -3171,7 +3906,7 @@ export class MockApiStore {
   }
 
   getAdminUsers(token: string | null | undefined, search = '') {
-    this.requireUser(token);
+    this.requireAdmin(token);
     const norm = normalizeSearchText(search);
     return this.users
       .filter((u) => !norm || normalizeSearchText(`${u.displayName} ${u.username} ${u.email}`).includes(norm))
@@ -3191,7 +3926,10 @@ export class MockApiStore {
   }
 
   updateUserRole(targetId: string, role: UserRole, token?: string | null) {
-    this.requireUser(token);
+    const admin = this.requireAdmin(token);
+    if (admin.id === targetId) {
+      throw new StoreError(400, 'Không thể tự thay đổi vai trò của chính mình');
+    }
     const u = this.findUser(targetId);
     if (!u) throw new StoreError(404, 'Không tìm thấy tài khoản');
     u.role = role;
@@ -3199,7 +3937,7 @@ export class MockApiStore {
   }
 
   updateUserTrust(targetId: string, isTrusted: boolean, token?: string | null) {
-    this.requireUser(token);
+    this.requireStaff(token);
     const u = this.findUser(targetId);
     if (!u) throw new StoreError(404, 'Không tìm thấy tài khoản');
     u.isTrusted = isTrusted;
@@ -3207,7 +3945,10 @@ export class MockApiStore {
   }
 
   updateUserBan(targetId: string, isBanned: boolean, token?: string | null) {
-    this.requireUser(token);
+    const admin = this.requireAdmin(token);
+    if (admin.id === targetId) {
+      throw new StoreError(400, 'Không thể tự khóa tài khoản của chính mình');
+    }
     const u = this.findUser(targetId);
     if (!u) throw new StoreError(404, 'Không tìm thấy tài khoản');
     u.isBanned = isBanned;
@@ -3215,7 +3956,7 @@ export class MockApiStore {
   }
 
   createGenre(token: string | null | undefined, body: { name: string; icon?: string }) {
-    this.requireUser(token);
+    this.requireAdmin(token);
     const name = (body.name || '').trim();
     if (!name) throw new StoreError(400, 'Tên thể loại không được để trống');
     const g: GenreItem = {
@@ -3234,20 +3975,25 @@ export class MockApiStore {
   }
 
   deleteGenre(genreId: string, token?: string | null) {
-    this.requireUser(token);
+    this.requireAdmin(token);
     this.genres = this.genres.filter((g) => g.id !== genreId);
     return { deleted: true };
   }
 
-  getConfigs() {
+  getConfigs(token?: string | null) {
+    this.requireAdmin(token);
     return this.configs;
   }
 
   updateConfigs(token: string | null | undefined, updates: Array<{ key: string; value: number }>) {
-    this.requireUser(token);
-    for (const u of updates) {
+    this.requireAdmin(token);
+    const validation = validateGamificationConfigUpdates(updates);
+    if (!validation.valid) {
+      throw new StoreError(400, validation.error);
+    }
+    for (const u of validation.normalized) {
       const row = this.configs.find((c) => c.key === u.key);
-      if (row && Number.isFinite(u.value)) row.value = Math.round(u.value);
+      if (row) row.value = u.value;
     }
     return this.configs;
   }
@@ -3293,12 +4039,12 @@ export class MockApiStore {
   }
 
   getAuthorApplications(token?: string | null) {
-    this.requireUser(token);
+    this.requireAdmin(token);
     return this.authorApplications;
   }
 
   reviewAuthorApplication(id: string, token: string | null | undefined, body: { decision: 'APPROVED' | 'REJECTED'; reviewNote?: string }) {
-    const admin = this.requireUser(token);
+    const admin = this.requireAdmin(token);
     const app = this.authorApplications.find((a) => a.id === id);
     if (!app) throw new StoreError(404, 'Không tìm thấy đơn');
     app.status = body.decision === 'APPROVED' ? AuthorApplicationStatus.APPROVED : AuthorApplicationStatus.REJECTED;
@@ -3310,6 +4056,910 @@ export class MockApiStore {
       if (applicant) applicant.role = UserRole.AUTHOR;
     }
     return app;
+  }
+
+  // ═══════════════════ SUBSCRIPTIONS & ENTITLEMENTS ═══════════════════
+
+  private getActiveSubscriptionRecord(userId: string): InternalUserSubscription | null {
+    const nowMs = Date.now();
+    return (
+      this.subscriptions.find(
+        (s) =>
+          s.userId === userId &&
+          (s.status === SubscriptionStatus.ACTIVE ||
+            s.status === SubscriptionStatus.TRIALING ||
+            s.status === SubscriptionStatus.CANCELLED) &&
+          new Date(s.currentPeriodEnd).getTime() > nowMs,
+      ) || null
+    );
+  }
+
+  getEffectiveEntitlements(userId: string): SubscriptionEntitlements {
+    const sub = this.getActiveSubscriptionRecord(userId);
+    return resolveUserEntitlements(
+      sub
+        ? {
+            tier: sub.tier,
+            status: sub.status,
+            currentPeriodEnd: sub.currentPeriodEnd,
+          }
+        : null,
+      this.subscriptionFlags,
+    );
+  }
+
+  getSubscriptionCatalog(token?: string | null): SubscriptionCatalogResponse {
+    const user = this.resolveUserFromToken(token);
+    const currentSub = user
+      ? this.subscriptions.find((s) => s.userId === user.id) || null
+      : null;
+    const effectiveEntitlements = user
+      ? this.getEffectiveEntitlements(user.id)
+      : SUBSCRIPTION_PLAN_CATALOG[SubscriptionTier.FREE].entitlements;
+
+    return {
+      flags: {
+        ...this.subscriptionFlags,
+        enabledTiers: { ...this.subscriptionFlags.enabledTiers },
+      },
+      plans: [...SUBSCRIPTION_PLAN_LIST],
+      currentSubscription: currentSub
+        ? {
+            id: currentSub.id,
+            tier: currentSub.tier,
+            billingCycle: currentSub.billingCycle,
+            status: currentSub.status,
+            provider: currentSub.provider,
+            priceVnd: currentSub.priceVnd,
+            currentPeriodStart: currentSub.currentPeriodStart,
+            currentPeriodEnd: currentSub.currentPeriodEnd,
+            cancelAtPeriodEnd: currentSub.cancelAtPeriodEnd,
+            freeVipPassesRemaining: currentSub.freeVipPassesRemaining,
+            streakShieldsRemaining: currentSub.streakShieldsRemaining,
+            createdAt: currentSub.createdAt,
+          }
+        : null,
+      effectiveEntitlements,
+      onWaitlist: user ? this.subscriptionWaitlist.has(user.id) : false,
+      waitlistCount: this.subscriptionWaitlist.size,
+    };
+  }
+
+  toggleSubscriptionWaitlist(token?: string | null) {
+    const user = this.requireUser(token);
+    if (this.subscriptionWaitlist.has(user.id)) {
+      this.subscriptionWaitlist.delete(user.id);
+      return { onWaitlist: false, waitlistCount: this.subscriptionWaitlist.size };
+    }
+    this.subscriptionWaitlist.add(user.id);
+    return { onWaitlist: true, waitlistCount: this.subscriptionWaitlist.size };
+  }
+
+  checkoutSubscription(
+    token: string | null | undefined,
+    body: { tier: SubscriptionTier; billingCycle?: BillingCycle },
+  ) {
+    const user = this.requireUser(token);
+    const isAdmin = user.role === UserRole.ADMIN;
+    if (this.subscriptionFlags.mode === SubscriptionRolloutMode.DISABLED && !isAdmin) {
+      throw new StoreError(403, 'Hệ thống gói thành viên hiện đang tạm đóng', 'FORBIDDEN');
+    }
+    if (this.subscriptionFlags.mode === SubscriptionRolloutMode.PREVIEW && !isAdmin) {
+      throw new StoreError(
+        403,
+        'Gói thành viên đang ở chế độ xem trước. Hãy đăng ký danh sách chờ để nhận thông báo mở bán.',
+        'FORBIDDEN',
+      );
+    }
+
+    const tier = body.tier;
+    if (!tier || tier === SubscriptionTier.FREE || !SUBSCRIPTION_PLAN_CATALOG[tier]) {
+      throw new StoreError(400, 'Vui lòng chọn gói OWOC Plus, Pro hoặc Ultra hợp lệ');
+    }
+    if (!this.subscriptionFlags.enabledTiers[tier]) {
+      throw new StoreError(400, `Gói ${SUBSCRIPTION_PLAN_CATALOG[tier].name} hiện đang tạm khóa`);
+    }
+
+    const billingCycle =
+      body.billingCycle === BillingCycle.ANNUAL ? BillingCycle.ANNUAL : BillingCycle.MONTHLY;
+    const plan = SUBSCRIPTION_PLAN_CATALOG[tier];
+    const priceVnd = getPlanPriceVnd(tier, billingCycle);
+    const now = new Date();
+    const periodDays = billingCycle === BillingCycle.ANNUAL ? 365 : 30;
+    const periodEnd = new Date(now.getTime() + periodDays * 86_400_000);
+    const cycleKey = `${tier}:${now.toISOString().slice(0, 7)}`;
+
+    for (const prev of this.subscriptions) {
+      if (prev.userId === user.id && prev.status === SubscriptionStatus.ACTIVE) {
+        prev.status = SubscriptionStatus.EXPIRED;
+      }
+    }
+
+    const record: InternalUserSubscription = {
+      id: this.nextId('sub'),
+      userId: user.id,
+      tier,
+      billingCycle,
+      status: SubscriptionStatus.ACTIVE,
+      provider: this.subscriptionFlags.mode === SubscriptionRolloutMode.LIVE ? 'GATEWAY' : 'SANDBOX',
+      priceVnd,
+      currentPeriodStart: now.toISOString(),
+      currentPeriodEnd: periodEnd.toISOString(),
+      cancelAtPeriodEnd: false,
+      freeVipPassesRemaining: plan.entitlements.reader.monthlyFreeVipPasses,
+      streakShieldsRemaining: plan.entitlements.reader.monthlyStreakShields,
+      lastStipendCycleKey: cycleKey,
+      createdAt: now.toISOString(),
+    };
+    this.subscriptions.unshift(record);
+
+    const stipend = plan.entitlements.reader.monthlyCoinStipend;
+    if (stipend > 0) {
+      const step = clampSafeBalance(user.coins, stipend, MAX_SAFE_COIN_BALANCE);
+      if (step.appliedDelta > 0) {
+        user.coins = step.nextBalance;
+        this.transactions.unshift({
+          id: this.nextId('tx'),
+          userId: user.id,
+          currency: 'COIN',
+          amount: step.appliedDelta,
+          source: 'subscription_stipend',
+          sourceId: record.id,
+          balanceAfter: user.coins,
+          note: `Xu định kỳ gói ${plan.name} (${billingCycle === BillingCycle.ANNUAL ? 'Chu kỳ năm' : 'Chu kỳ tháng'})`,
+          createdAt: now.toISOString(),
+        });
+      }
+    }
+
+    return {
+      subscription: record,
+      effectiveEntitlements: this.getEffectiveEntitlements(user.id),
+      user: this.toUserProfile(user),
+    };
+  }
+
+  setSubscriptionCancelAtPeriodEnd(token: string | null | undefined, cancelAtPeriodEnd: boolean) {
+    const user = this.requireUser(token);
+    const sub = this.getActiveSubscriptionRecord(user.id);
+    if (!sub) {
+      throw new StoreError(400, 'Bạn chưa có gói thành viên đang hoạt động');
+    }
+    sub.cancelAtPeriodEnd = cancelAtPeriodEnd;
+    sub.status = cancelAtPeriodEnd ? SubscriptionStatus.CANCELLED : SubscriptionStatus.ACTIVE;
+    return {
+      subscription: sub,
+      effectiveEntitlements: this.getEffectiveEntitlements(user.id),
+    };
+  }
+
+  simulateSandboxRenewal(token?: string | null) {
+    const user = this.requireUser(token);
+    if (
+      this.subscriptionFlags.mode !== SubscriptionRolloutMode.SANDBOX &&
+      user.role !== UserRole.ADMIN
+    ) {
+      throw new StoreError(403, 'Chỉ hỗ trợ gia hạn giả lập trong chế độ Sandbox');
+    }
+    const sub = this.getActiveSubscriptionRecord(user.id);
+    if (!sub) {
+      throw new StoreError(400, 'Không có gói thành viên đang hoạt động để gia hạn');
+    }
+    const plan = SUBSCRIPTION_PLAN_CATALOG[sub.tier];
+    const now = new Date();
+    const nextEnd = new Date(new Date(sub.currentPeriodEnd).getTime() + 30 * 86_400_000);
+    sub.currentPeriodEnd = nextEnd.toISOString();
+    sub.status = SubscriptionStatus.ACTIVE;
+    sub.cancelAtPeriodEnd = false;
+    sub.freeVipPassesRemaining = plan.entitlements.reader.monthlyFreeVipPasses;
+    sub.streakShieldsRemaining = plan.entitlements.reader.monthlyStreakShields;
+
+    const stipend = plan.entitlements.reader.monthlyCoinStipend;
+    if (stipend > 0) {
+      const step = clampSafeBalance(user.coins, stipend, MAX_SAFE_COIN_BALANCE);
+      if (step.appliedDelta > 0) {
+        user.coins = step.nextBalance;
+        this.transactions.unshift({
+          id: this.nextId('tx'),
+          userId: user.id,
+          currency: 'COIN',
+          amount: step.appliedDelta,
+          source: 'subscription_stipend',
+          sourceId: sub.id,
+          balanceAfter: user.coins,
+          note: `Gia hạn Sandbox · Xu định kỳ gói ${plan.name}`,
+          createdAt: now.toISOString(),
+        });
+      }
+    }
+
+    return {
+      subscription: sub,
+      user: this.toUserProfile(user),
+    };
+  }
+
+  getAdminSubscriptionOverview(token?: string | null): AdminSubscriptionOverviewResponse {
+    this.requireAdmin(token);
+    const nowMs = Date.now();
+    const activeSubs = this.subscriptions.filter(
+      (s) =>
+        (s.status === SubscriptionStatus.ACTIVE ||
+          s.status === SubscriptionStatus.TRIALING ||
+          s.status === SubscriptionStatus.CANCELLED) &&
+        new Date(s.currentPeriodEnd).getTime() > nowMs,
+    );
+
+    const activeByTier: Record<SubscriptionTier, number> = {
+      [SubscriptionTier.FREE]: 0,
+      [SubscriptionTier.PLUS]: 0,
+      [SubscriptionTier.PRO]: 0,
+      [SubscriptionTier.ULTRA]: 0,
+    };
+    for (const s of activeSubs) {
+      activeByTier[s.tier] = (activeByTier[s.tier] || 0) + 1;
+    }
+
+    const pendingWds = this.withdrawals.filter(
+      (w) => w.status === WithdrawalStatus.PENDING || w.status === WithdrawalStatus.PROCESSING,
+    );
+
+    return {
+      flags: {
+        ...this.subscriptionFlags,
+        enabledTiers: { ...this.subscriptionFlags.enabledTiers },
+      },
+      stats: {
+        totalSubscribers: activeSubs.length,
+        activeByTier,
+        waitlistCount: this.subscriptionWaitlist.size,
+        pendingWithdrawalsCount: pendingWds.length,
+        pendingWithdrawalsCoins: pendingWds.reduce((acc, w) => acc + w.grossCoins, 0),
+      },
+      subscribers: activeSubs
+        .map((s) => {
+          const u = this.findUser(s.userId);
+          if (!u) return null;
+          return {
+            userId: u.id,
+            username: u.username,
+            displayName: u.displayName,
+            email: u.email,
+            role: u.role,
+            subscription: {
+              id: s.id,
+              tier: s.tier,
+              billingCycle: s.billingCycle,
+              status: s.status,
+              provider: s.provider,
+              priceVnd: s.priceVnd,
+              currentPeriodStart: s.currentPeriodStart,
+              currentPeriodEnd: s.currentPeriodEnd,
+              cancelAtPeriodEnd: s.cancelAtPeriodEnd,
+              freeVipPassesRemaining: s.freeVipPassesRemaining,
+              streakShieldsRemaining: s.streakShieldsRemaining,
+              createdAt: s.createdAt,
+            },
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x)),
+    };
+  }
+
+  updateAdminSubscriptionConfig(
+    token: string | null | undefined,
+    patch: Partial<SystemSubscriptionFlags>,
+  ): SystemSubscriptionFlags {
+    this.requireAdmin(token);
+    const validModes = Object.values(SubscriptionRolloutMode);
+    if (patch.mode && !validModes.includes(patch.mode)) {
+      throw new StoreError(400, 'Chế độ kích hoạt gói không hợp lệ');
+    }
+    this.subscriptionFlags = {
+      mode: patch.mode ?? this.subscriptionFlags.mode,
+      enabledTiers: {
+        ...this.subscriptionFlags.enabledTiers,
+        ...(patch.enabledTiers || {}),
+        [SubscriptionTier.FREE]: true,
+      },
+      depositsEnabled:
+        typeof patch.depositsEnabled === 'boolean'
+          ? patch.depositsEnabled
+          : this.subscriptionFlags.depositsEnabled,
+      withdrawalsEnabled:
+        typeof patch.withdrawalsEnabled === 'boolean'
+          ? patch.withdrawalsEnabled
+          : this.subscriptionFlags.withdrawalsEnabled,
+    };
+    return {
+      ...this.subscriptionFlags,
+      enabledTiers: { ...this.subscriptionFlags.enabledTiers },
+    };
+  }
+
+  // ═══════════════════ WALLET, DEPOSITS & AUTHOR WITHDRAWALS ═══════════════════
+
+  private canUserWithdraw(user: InternalUser): boolean {
+    return (
+      user.role === UserRole.AUTHOR ||
+      user.role === UserRole.MODERATOR ||
+      user.role === UserRole.ADMIN
+    );
+  }
+
+  private formatWithdrawalItem(w: InternalWithdrawalRequest): WithdrawalRequestItem {
+    const pa = this.payoutAccounts.find((a) => a.id === w.payoutAccountId);
+    return {
+      id: w.id,
+      payoutAccount: pa
+        ? {
+            id: pa.id,
+            method: pa.method,
+            providerName: pa.providerName,
+            accountNumberMasked: pa.accountNumberMasked,
+            accountHolder: pa.accountHolder,
+          }
+        : {
+            id: w.payoutAccountId,
+            method: PayoutMethod.BANK_TRANSFER,
+            providerName: 'Ngân hàng',
+            accountNumberMasked: '••••',
+            accountHolder: 'Tác giả',
+          },
+      grossCoins: w.grossCoins,
+      feePercent: w.feePercent,
+      feeCoins: w.feeCoins,
+      netCoins: w.netCoins,
+      netVnd: w.netVnd,
+      status: w.status,
+      reviewNote: w.reviewNote,
+      providerRef: w.providerRef,
+      createdAt: w.createdAt,
+      processedAt: w.processedAt,
+    };
+  }
+
+  getWalletOverview(token?: string | null): WalletOverviewResponse {
+    const user = this.requireUser(token);
+    const entitlements = this.getEffectiveEntitlements(user.id);
+    const userTx = this.transactions.filter((t) => t.userId === user.id && t.currency === 'COIN');
+
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+
+    let totalDepositedCoins = 0;
+    let totalSpentCoins = 0;
+    let totalEarnedRevenueCoins = 0;
+    let monthlySpentCoins = 0;
+    let monthlyEarnedCoins = 0;
+
+    for (const tx of userTx) {
+      const ts = new Date(tx.createdAt);
+      if (tx.source === 'wallet_deposit' || tx.source === 'deposit_bonus') {
+        totalDepositedCoins += Math.max(0, tx.amount);
+      }
+      if (tx.amount < 0 && tx.source !== 'author_withdrawal') {
+        totalSpentCoins += Math.abs(tx.amount);
+        if (ts >= monthStart) monthlySpentCoins += Math.abs(tx.amount);
+      }
+      if (tx.source === 'author_revenue' && tx.amount > 0) {
+        totalEarnedRevenueCoins += tx.amount;
+        if (ts >= monthStart) monthlyEarnedCoins += tx.amount;
+      }
+    }
+
+    const userDeposits = this.depositOrders.filter((d) => d.userId === user.id);
+    const userWithdrawals = this.withdrawals.filter((w) => w.userId === user.id);
+    const totalWithdrawnVnd = userWithdrawals
+      .filter((w) => w.status === WithdrawalStatus.COMPLETED)
+      .reduce((acc, w) => acc + w.netVnd, 0);
+    const withdrawalsThisMonth = userWithdrawals.filter(
+      (w) =>
+        new Date(w.createdAt) >= monthStart &&
+        w.status !== WithdrawalStatus.CANCELLED &&
+        w.status !== WithdrawalStatus.REJECTED,
+    ).length;
+
+    const userPayoutAccounts = this.payoutAccounts
+      .filter((a) => a.userId === user.id && !a.deletedAt)
+      .map(({ accountNumber: _an, deletedAt: _da, userId: _uid, ...rest }) => rest);
+
+    return {
+      spendableCoins: user.coins,
+      withdrawableCoins: user.withdrawableCoins ?? 0,
+      escrowedCoins: user.escrowedCoins ?? 0,
+      totalDepositedCoins,
+      totalSpentCoins,
+      totalEarnedRevenueCoins,
+      totalWithdrawnVnd,
+      monthlySpentCoins,
+      monthlyEarnedCoins,
+      canWithdraw: this.canUserWithdraw(user),
+      withdrawalsThisMonth,
+      flags: {
+        ...this.subscriptionFlags,
+        enabledTiers: { ...this.subscriptionFlags.enabledTiers },
+      },
+      entitlements,
+      depositPackages: [...DEPOSIT_PACKAGES],
+      recentDeposits: userDeposits.slice(0, 20).map(({ userId: _u, idempotencyKey: _ik, ...rest }) => rest),
+      recentWithdrawals: userWithdrawals.slice(0, 20).map((w) => this.formatWithdrawalItem(w)),
+      payoutAccounts: userPayoutAccounts,
+    };
+  }
+
+  getBillingAnalytics(token?: string | null): BillingAnalyticsResponse {
+    const user = this.requireUser(token);
+    const userTx = this.transactions.filter((t) => t.userId === user.id && t.currency === 'COIN');
+    const now = new Date();
+    const monthlySeries: MonthlyCashflowPoint[] = [];
+    const monthMap = new Map<string, MonthlyCashflowPoint>();
+
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const point: MonthlyCashflowPoint = {
+        monthKey,
+        label: `T${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getFullYear()).slice(-2)}`,
+        inflowCoins: 0,
+        outflowCoins: 0,
+        earnedRevenueCoins: 0,
+      };
+      monthlySeries.push(point);
+      monthMap.set(monthKey, point);
+    }
+
+    let totalInflowCoins = 0;
+    let totalOutflowCoins = 0;
+    const categoryMap = new Map<string, SpendingCategoryPoint>();
+
+    for (const tx of userTx) {
+      const d = new Date(tx.createdAt);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const bucket = monthMap.get(key);
+      if (tx.amount > 0) {
+        totalInflowCoins += tx.amount;
+        if (bucket) {
+          bucket.inflowCoins += tx.amount;
+          if (tx.source === 'author_revenue') bucket.earnedRevenueCoins += tx.amount;
+        }
+      } else if (tx.amount < 0) {
+        const abs = Math.abs(tx.amount);
+        totalOutflowCoins += abs;
+        if (bucket) bucket.outflowCoins += abs;
+        const cat = categoryMap.get(tx.source) || {
+          source: tx.source,
+          label: getRewardSourceLabel(tx.source),
+          coins: 0,
+          count: 0,
+        };
+        cat.coins += abs;
+        cat.count += 1;
+        categoryMap.set(tx.source, cat);
+      }
+    }
+
+    return {
+      spendableCoins: user.coins,
+      withdrawableCoins: user.withdrawableCoins ?? 0,
+      escrowedCoins: user.escrowedCoins ?? 0,
+      totalInflowCoins,
+      totalOutflowCoins,
+      totalUnlockedChapters: this.unlocks.filter((u) => u.userId === user.id).length,
+      monthlySeries,
+      spendingByCategory: Array.from(categoryMap.values()).sort((a, b) => b.coins - a.coins),
+    };
+  }
+
+  createDepositOrder(
+    token: string | null | undefined,
+    body: { packageCode: string; paymentMethod?: string; idempotencyKey?: string },
+  ) {
+    const user = this.requireUser(token);
+    if (!this.subscriptionFlags.depositsEnabled) {
+      throw new StoreError(403, 'Tính năng nạp Xu hiện đang tạm đóng', 'FORBIDDEN');
+    }
+    const pkg = DEPOSIT_PACKAGE_MAP[body.packageCode];
+    if (!pkg) {
+      throw new StoreError(400, 'Gói nạp Xu không hợp lệ');
+    }
+
+    if (body.idempotencyKey) {
+      const existing = this.depositOrders.find(
+        (d) => d.userId === user.id && d.idempotencyKey === body.idempotencyKey,
+      );
+      if (existing) {
+        const { userId: _u, idempotencyKey: _ik, ...rest } = existing;
+        return rest;
+      }
+    }
+
+    const allowedMethods = new Set(['VIETQR', 'MOMO', 'VNPAY', 'CARD', 'SANDBOX']);
+    const method = allowedMethods.has((body.paymentMethod || '').toUpperCase())
+      ? (body.paymentMethod || 'VIETQR').toUpperCase()
+      : 'VIETQR';
+
+    const nowIso = new Date().toISOString();
+    const order: InternalDepositOrder = {
+      id: this.nextId('dep'),
+      userId: user.id,
+      packageCode: pkg.code,
+      packageLabel: pkg.label,
+      amountVnd: pkg.amountVnd,
+      baseCoins: pkg.baseCoins,
+      bonusCoins: pkg.bonusCoins,
+      totalCoins: pkg.baseCoins + pkg.bonusCoins,
+      paymentMethod: method,
+      provider: this.subscriptionFlags.mode === SubscriptionRolloutMode.LIVE ? 'GATEWAY' : 'SANDBOX',
+      status: DepositOrderStatus.PENDING,
+      providerRef: `sbx_dep_${crypto.randomBytes(4).toString('hex')}`,
+      idempotencyKey: body.idempotencyKey,
+      createdAt: nowIso,
+      completedAt: null,
+    };
+    this.depositOrders.unshift(order);
+    const { userId: _u, idempotencyKey: _ik, ...rest } = order;
+    return rest;
+  }
+
+  confirmDepositOrder(
+    orderId: string,
+    token: string | null | undefined,
+    outcome: 'COMPLETED' | 'FAILED' = 'COMPLETED',
+  ) {
+    const user = this.requireUser(token);
+    const order = this.depositOrders.find((d) => d.id === orderId && d.userId === user.id);
+    if (!order) throw new StoreError(404, 'Không tìm thấy đơn nạp Xu', 'NOT_FOUND');
+    if (order.status !== DepositOrderStatus.PENDING) {
+      const { userId: _u, idempotencyKey: _ik, ...rest } = order;
+      return { order: rest, user: this.toUserProfile(user) };
+    }
+
+    const nowIso = new Date().toISOString();
+    if (outcome === 'FAILED') {
+      order.status = DepositOrderStatus.FAILED;
+      const { userId: _u, idempotencyKey: _ik, ...rest } = order;
+      return { order: rest, user: this.toUserProfile(user) };
+    }
+
+    order.status = DepositOrderStatus.COMPLETED;
+    order.completedAt = nowIso;
+
+    const baseStep = clampSafeBalance(user.coins, order.baseCoins, MAX_SAFE_COIN_BALANCE);
+    user.coins = baseStep.nextBalance;
+    if (baseStep.appliedDelta > 0) {
+      this.transactions.unshift({
+        id: this.nextId('tx'),
+        userId: user.id,
+        currency: 'COIN',
+        amount: baseStep.appliedDelta,
+        source: 'wallet_deposit',
+        sourceId: order.id,
+        balanceAfter: user.coins,
+        note: `Nạp ${order.baseCoins} Xu (${order.amountVnd.toLocaleString('vi-VN')}đ)`,
+        createdAt: nowIso,
+      });
+    }
+
+    if (order.bonusCoins > 0) {
+      const bonusStep = clampSafeBalance(user.coins, order.bonusCoins, MAX_SAFE_COIN_BALANCE);
+      user.coins = bonusStep.nextBalance;
+      if (bonusStep.appliedDelta > 0) {
+        this.transactions.unshift({
+          id: this.nextId('tx'),
+          userId: user.id,
+          currency: 'COIN',
+          amount: bonusStep.appliedDelta,
+          source: 'deposit_bonus',
+          sourceId: order.id,
+          balanceAfter: user.coins,
+          note: `Thưởng nạp ${order.packageLabel}`,
+          createdAt: nowIso,
+        });
+      }
+    }
+
+    const { userId: _u, idempotencyKey: _ik, ...rest } = order;
+    return { order: rest, user: this.toUserProfile(user) };
+  }
+
+  addPayoutAccount(
+    token: string | null | undefined,
+    body: {
+      method: PayoutMethod;
+      providerName: string;
+      accountNumber: string;
+      accountHolder: string;
+      isDefault?: boolean;
+    },
+  ): PayoutAccountItem {
+    const user = this.requireUser(token);
+    if (!this.canUserWithdraw(user)) {
+      throw new StoreError(403, 'Chỉ tác giả mới có thể thêm tài khoản rút doanh thu', 'FORBIDDEN');
+    }
+    const validation = validatePayoutAccountInput(body);
+    if (!validation.valid) {
+      throw new StoreError(400, validation.error || 'Thông tin tài khoản nhận tiền không hợp lệ');
+    }
+    const activeAccounts = this.payoutAccounts.filter((a) => a.userId === user.id && !a.deletedAt);
+    if (activeAccounts.length >= 5) {
+      throw new StoreError(400, 'Chỉ được lưu tối đa 5 tài khoản nhận tiền');
+    }
+
+    const isDefault = Boolean(body.isDefault) || activeAccounts.length === 0;
+    if (isDefault) {
+      for (const acc of activeAccounts) acc.isDefault = false;
+    }
+
+    const item: InternalPayoutAccount = {
+      id: this.nextId('pa'),
+      userId: user.id,
+      method: body.method,
+      providerName: validation.providerName,
+      accountNumber: validation.accountNumber,
+      accountNumberMasked: maskAccountNumber(validation.accountNumber),
+      accountHolder: validation.accountHolder,
+      isDefault,
+      deletedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+    this.payoutAccounts.unshift(item);
+    const { accountNumber: _an, deletedAt: _da, userId: _uid, ...rest } = item;
+    return rest;
+  }
+
+  deletePayoutAccount(accountId: string, token?: string | null) {
+    const user = this.requireUser(token);
+    const acc = this.payoutAccounts.find((a) => a.id === accountId && a.userId === user.id && !a.deletedAt);
+    if (!acc) throw new StoreError(404, 'Không tìm thấy tài khoản nhận tiền', 'NOT_FOUND');
+    acc.deletedAt = new Date().toISOString();
+    acc.isDefault = false;
+    return { deleted: true };
+  }
+
+  createWithdrawalRequest(
+    token: string | null | undefined,
+    body: { payoutAccountId: string; grossCoins: number; idempotencyKey?: string },
+  ) {
+    const user = this.requireUser(token);
+    if (!this.canUserWithdraw(user)) {
+      throw new StoreError(403, 'Chỉ tác giả mới có quyền rút doanh thu Xu', 'FORBIDDEN');
+    }
+    if (!this.subscriptionFlags.withdrawalsEnabled) {
+      throw new StoreError(403, 'Tính năng rút doanh thu hiện đang tạm đóng', 'FORBIDDEN');
+    }
+
+    if (body.idempotencyKey) {
+      const existing = this.withdrawals.find(
+        (w) => w.userId === user.id && w.idempotencyKey === body.idempotencyKey,
+      );
+      if (existing) {
+        return { withdrawal: this.formatWithdrawalItem(existing), user: this.toUserProfile(user) };
+      }
+    }
+
+    const entitlements = this.getEffectiveEntitlements(user.id);
+    const quote = calculateWithdrawalQuote(Number(body.grossCoins), entitlements);
+    if (!quote.valid) {
+      throw new StoreError(400, quote.error || 'Số Xu rút không hợp lệ');
+    }
+
+    const account = this.payoutAccounts.find(
+      (a) => a.id === body.payoutAccountId && a.userId === user.id && !a.deletedAt,
+    );
+    if (!account) {
+      throw new StoreError(400, 'Vui lòng chọn tài khoản nhận tiền hợp lệ');
+    }
+
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+    const usedThisMonth = this.withdrawals.filter(
+      (w) =>
+        w.userId === user.id &&
+        new Date(w.createdAt) >= monthStart &&
+        w.status !== WithdrawalStatus.CANCELLED &&
+        w.status !== WithdrawalStatus.REJECTED,
+    ).length;
+    if (usedThisMonth >= entitlements.author.monthlyWithdrawalLimit) {
+      throw new StoreError(
+        400,
+        `Bạn đã đạt giới hạn ${entitlements.author.monthlyWithdrawalLimit} yêu cầu rút tiền trong tháng này`,
+      );
+    }
+
+    const availableEarned = user.withdrawableCoins ?? 0;
+    if (availableEarned < quote.grossCoins) {
+      throw new StoreError(
+        400,
+        `Số dư doanh thu có thể rút không đủ (hiện có ${availableEarned} Xu doanh thu, chỉ Xu kiếm từ chương VIP mới được rút)`,
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    user.withdrawableCoins = availableEarned - quote.grossCoins;
+    user.escrowedCoins = (user.escrowedCoins ?? 0) + quote.grossCoins;
+
+    const req: InternalWithdrawalRequest = {
+      id: this.nextId('wd'),
+      userId: user.id,
+      payoutAccountId: account.id,
+      grossCoins: quote.grossCoins,
+      feePercent: quote.feePercent,
+      feeCoins: quote.feeCoins,
+      netCoins: quote.netCoins,
+      netVnd: quote.netVnd,
+      status: WithdrawalStatus.PENDING,
+      idempotencyKey: body.idempotencyKey,
+      reviewedBy: null,
+      reviewNote: null,
+      providerRef: null,
+      createdAt: nowIso,
+      processedAt: null,
+    };
+    this.withdrawals.unshift(req);
+
+    this.transactions.unshift({
+      id: this.nextId('tx'),
+      userId: user.id,
+      currency: 'COIN',
+      amount: -quote.grossCoins,
+      source: 'author_withdrawal',
+      sourceId: req.id,
+      balanceAfter: user.withdrawableCoins,
+      note: `Tạm giữ rút ${quote.grossCoins} Xu doanh thu (${quote.netVnd.toLocaleString('vi-VN')}đ)`,
+      createdAt: nowIso,
+    });
+
+    return {
+      withdrawal: this.formatWithdrawalItem(req),
+      user: this.toUserProfile(user),
+    };
+  }
+
+  cancelWithdrawalRequest(withdrawalId: string, token?: string | null) {
+    const user = this.requireUser(token);
+    const req = this.withdrawals.find((w) => w.id === withdrawalId && w.userId === user.id);
+    if (!req) throw new StoreError(404, 'Không tìm thấy yêu cầu rút tiền', 'NOT_FOUND');
+    if (req.status !== WithdrawalStatus.PENDING) {
+      throw new StoreError(400, 'Chỉ có thể hủy yêu cầu đang ở trạng thái chờ duyệt');
+    }
+
+    const nowIso = new Date().toISOString();
+    req.status = WithdrawalStatus.CANCELLED;
+    req.processedAt = nowIso;
+    user.withdrawableCoins = (user.withdrawableCoins ?? 0) + req.grossCoins;
+    user.escrowedCoins = Math.max(0, (user.escrowedCoins ?? 0) - req.grossCoins);
+
+    this.transactions.unshift({
+      id: this.nextId('tx'),
+      userId: user.id,
+      currency: 'COIN',
+      amount: req.grossCoins,
+      source: 'withdrawal_refund',
+      sourceId: req.id,
+      balanceAfter: user.withdrawableCoins,
+      note: `Hoàn trả ${req.grossCoins} Xu do hủy yêu cầu rút tiền`,
+      createdAt: nowIso,
+    });
+
+    return {
+      withdrawal: this.formatWithdrawalItem(req),
+      user: this.toUserProfile(user),
+    };
+  }
+
+  convertEarningsToSpendable(token: string | null | undefined, amountCoins: number) {
+    const user = this.requireUser(token);
+    if (!this.canUserWithdraw(user)) {
+      throw new StoreError(403, 'Chỉ tác giả mới có doanh thu để chuyển đổi', 'FORBIDDEN');
+    }
+    const amt = Number(amountCoins);
+    if (!Number.isInteger(amt) || amt <= 0) {
+      throw new StoreError(400, 'Số Xu chuyển đổi phải là số nguyên dương');
+    }
+    const available = user.withdrawableCoins ?? 0;
+    if (available < amt) {
+      throw new StoreError(400, `Số dư doanh thu không đủ (hiện có ${available} Xu)`);
+    }
+
+    const nowIso = new Date().toISOString();
+    user.withdrawableCoins = available - amt;
+    const step = clampSafeBalance(user.coins, amt, MAX_SAFE_COIN_BALANCE);
+    user.coins = step.nextBalance;
+
+    this.transactions.unshift({
+      id: this.nextId('tx'),
+      userId: user.id,
+      currency: 'COIN',
+      amount: step.appliedDelta,
+      source: 'earnings_convert',
+      sourceId: null,
+      balanceAfter: user.coins,
+      note: `Chuyển ${amt} Xu doanh thu sang ví chi tiêu (phí 0%)`,
+      createdAt: nowIso,
+    });
+
+    return {
+      spendableCoins: user.coins,
+      withdrawableCoins: user.withdrawableCoins,
+      user: this.toUserProfile(user),
+    };
+  }
+
+  getAdminWithdrawals(token?: string | null, status?: string | null): AdminWithdrawalItem[] {
+    this.requireAdmin(token);
+    return this.withdrawals
+      .filter((w) => !status || status === 'ALL' || w.status === status)
+      .map((w) => {
+        const u = this.findUser(w.userId);
+        return {
+          ...this.formatWithdrawalItem(w),
+          user: u
+            ? {
+                id: u.id,
+                username: u.username,
+                displayName: u.displayName,
+                email: u.email,
+                role: u.role,
+              }
+            : {
+                id: w.userId,
+                username: 'unknown',
+                displayName: 'Tác giả',
+                email: '',
+                role: UserRole.AUTHOR,
+              },
+        };
+      });
+  }
+
+  reviewAdminWithdrawal(
+    withdrawalId: string,
+    token: string | null | undefined,
+    body: { action: 'APPROVE' | 'REJECT'; note?: string; providerRef?: string },
+  ) {
+    const admin = this.requireAdmin(token);
+    const req = this.withdrawals.find((w) => w.id === withdrawalId);
+    if (!req) throw new StoreError(404, 'Không tìm thấy yêu cầu rút tiền', 'NOT_FOUND');
+    if (req.status !== WithdrawalStatus.PENDING && req.status !== WithdrawalStatus.PROCESSING) {
+      throw new StoreError(400, 'Yêu cầu rút tiền này đã được xử lý trước đó');
+    }
+
+    const author = this.findUser(req.userId);
+    const nowIso = new Date().toISOString();
+    req.reviewedBy = admin.id;
+    req.processedAt = nowIso;
+
+    if (body.action === 'APPROVE') {
+      req.status = WithdrawalStatus.COMPLETED;
+      req.reviewNote = (body.note || '').trim() || 'Đã duyệt và giải ngân thành công';
+      req.providerRef = (body.providerRef || '').trim() || `PAY-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      if (author) {
+        author.escrowedCoins = Math.max(0, (author.escrowedCoins ?? 0) - req.grossCoins);
+      }
+      return this.formatWithdrawalItem(req);
+    }
+
+    req.status = WithdrawalStatus.REJECTED;
+    req.reviewNote = (body.note || '').trim() || 'Yêu cầu rút tiền bị từ chối';
+    if (author) {
+      author.withdrawableCoins = (author.withdrawableCoins ?? 0) + req.grossCoins;
+      author.escrowedCoins = Math.max(0, (author.escrowedCoins ?? 0) - req.grossCoins);
+      this.transactions.unshift({
+        id: this.nextId('tx'),
+        userId: author.id,
+        currency: 'COIN',
+        amount: req.grossCoins,
+        source: 'withdrawal_refund',
+        sourceId: req.id,
+        balanceAfter: author.withdrawableCoins,
+        note: `Hoàn trả Xu rút tiền: ${req.reviewNote}`,
+        createdAt: nowIso,
+      });
+    }
+    return this.formatWithdrawalItem(req);
   }
 }
 

@@ -5,10 +5,12 @@
   "scripts": {
     "prebuild": "prisma generate",
     "build": "nest build",
+    "predev": "prisma generate",
     "dev": "nest start --watch",
     "start": "nest start",
     "start:prod": "node dist/src/main.js",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
+    "pretype-check": "prisma generate",
     "type-check": "tsc --noEmit",
     "test": "jest",
     "test:watch": "jest --watch",

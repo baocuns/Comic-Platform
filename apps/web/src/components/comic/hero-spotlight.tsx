@@ -16,10 +16,6 @@ export function HeroSpotlight({ comics, isLoading }: HeroSpotlightProps) {
   const [index, setIndex] = useState(0);
 
   useEffect(() => {
-    setIndex(0);
-  }, [comics?.length]);
-
-  useEffect(() => {
     if (!comics || comics.length <= 1) return;
     const timer = setInterval(() => {
       setIndex((prev) => (prev + 1) % comics.length);

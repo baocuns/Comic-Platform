@@ -61,9 +61,15 @@ function ModerationContent() {
   const isAdmin = user?.role === 'ADMIN';
   const requestedTab = searchParams.get('tab');
 
-  const [tab, setTab] = useState<ModerationTab>(() =>
-    resolveRequestedTab(requestedTab, isAdmin),
-  );
+  const [tabOverride, setTabOverride] = useState<{
+    fromQuery: string | null;
+    value: ModerationTab;
+  } | null>(null);
+  const tab =
+    tabOverride && tabOverride.fromQuery === requestedTab
+      ? tabOverride.value
+      : resolveRequestedTab(requestedTab, isAdmin);
+
   const [authorStatusFilter, setAuthorStatusFilter] = useState<AuthorApplicationStatus | 'ALL'>(
     AuthorApplicationStatus.PENDING,
   );
@@ -72,7 +78,7 @@ function ModerationContent() {
   const [pendingReportsCount, setPendingReportsCount] = useState(0);
   const [logs, setLogs] = useState<ModerationLogEntry[]>([]);
   const [authorApps, setAuthorApps] = useState<AuthorApplicationItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
 
   const [rejectTarget, setRejectTarget] = useState<ModerationItem | null>(null);
   const [rejectReason, setRejectReason] = useState('');
@@ -83,56 +89,79 @@ function ModerationContent() {
   const [authorRejectNote, setAuthorRejectNote] = useState('');
   const [reviewingAppId, setReviewingAppId] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (requestedTab) {
-      setTab(resolveRequestedTab(requestedTab, isAdmin));
-    }
-  }, [requestedTab, isAdmin]);
+  const fetchKey = accessToken && isStaff ? `${accessToken}:${isAdmin ? 'admin' : 'mod'}` : null;
+  const loading = Boolean(fetchKey && loadedKey !== fetchKey);
 
-  const handleTabChange = useCallback(
-    (nextTab: ModerationTab) => {
-      setTab(nextTab);
-      const nextQs = nextTab === 'pending' ? '' : `?tab=${nextTab}`;
-      router.replace(`/studio/moderation${nextQs}`, { scroll: false });
-    },
-    [router],
-  );
+  const handleTabChange = (nextTab: ModerationTab) => {
+    setTabOverride({ fromQuery: requestedTab, value: nextTab });
+    const nextQs = nextTab === 'pending' ? '' : `?tab=${nextTab}`;
+    router.replace(`/studio/moderation${nextQs}`, { scroll: false });
+  };
+
+  const fetchModerationData = useCallback(async (signal?: AbortSignal) => {
+    if (!accessToken || !isStaff) return null;
+    const [pRes, rRes, lRes, aRes] = await Promise.all([
+      api.get<{ data: ModerationItem[] }>('/moderation/pending', { token: accessToken, signal }),
+      api.get<{ data: ReportItem[]; meta?: ReportListMeta }>('/reports?status=PENDING&limit=1', {
+        token: accessToken,
+        signal,
+      }),
+      api.get<{ data: ModerationLogEntry[] }>('/moderation/logs', { token: accessToken, signal }),
+      isAdmin
+        ? api.get<{ data: AuthorApplicationItem[] }>('/admin/author-applications?status=ALL', {
+            token: accessToken,
+            signal,
+          })
+        : Promise.resolve({ data: [] as AuthorApplicationItem[] }),
+    ]);
+    return {
+      pending: pRes.data || [],
+      pendingReportsCount:
+        rRes.meta?.summary?.pending ?? rRes.meta?.total ?? (rRes.data || []).length,
+      logs: lRes.data || [],
+      authorApps: aRes.data || [],
+    };
+  }, [accessToken, isAdmin, isStaff]);
 
   const loadData = useCallback(async () => {
-    if (!accessToken || !isStaff) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
+    if (!fetchKey) return;
     try {
-      const [pRes, rRes, lRes, aRes] = await Promise.all([
-        api.get<{ data: ModerationItem[] }>('/moderation/pending', { token: accessToken }),
-        api.get<{ data: ReportItem[]; meta?: ReportListMeta }>('/reports?status=PENDING&limit=1', {
-          token: accessToken,
-        }),
-        api.get<{ data: ModerationLogEntry[] }>('/moderation/logs', { token: accessToken }),
-        isAdmin
-          ? api.get<{ data: AuthorApplicationItem[] }>('/admin/author-applications?status=ALL', {
-              token: accessToken,
-            })
-          : Promise.resolve({ data: [] as AuthorApplicationItem[] }),
-      ]);
-      setPending(pRes.data || []);
-      setPendingReportsCount(
-        rRes.meta?.summary?.pending ?? rRes.meta?.total ?? (rRes.data || []).length,
-      );
-      setLogs(lRes.data || []);
-      setAuthorApps(aRes.data || []);
+      const data = await fetchModerationData();
+      if (!data) return;
+      setPending(data.pending);
+      setPendingReportsCount(data.pendingReportsCount);
+      setLogs(data.logs);
+      setAuthorApps(data.authorApps);
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : 'Không thể tải dữ liệu kiểm duyệt');
     } finally {
-      setLoading(false);
+      setLoadedKey(fetchKey);
     }
-  }, [accessToken, isAdmin, isStaff, toast]);
+  }, [fetchKey, fetchModerationData, toast]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    if (!fetchKey) return;
+    const controller = new AbortController();
+    fetchModerationData(controller.signal)
+      .then((data) => {
+        if (!data || controller.signal.aborted) return;
+        setPending(data.pending);
+        setPendingReportsCount(data.pendingReportsCount);
+        setLogs(data.logs);
+        setAuthorApps(data.authorApps);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          toast.error(err instanceof ApiError ? err.message : 'Không thể tải dữ liệu kiểm duyệt');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoadedKey(fetchKey);
+        }
+      });
+    return () => controller.abort();
+  }, [fetchKey, fetchModerationData, toast]);
 
   const handleApprove = async (item: ModerationItem) => {
     const key = `${item.targetType}:${item.targetId}`;

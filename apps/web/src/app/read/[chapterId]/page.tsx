@@ -94,7 +94,7 @@ export default function ReaderPage() {
 
   const [blocks, setBlocks] = useState<LoadedChapterBlock[]>([]);
   const [activeId, setActiveId] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [loadedChapterKey, setLoadedChapterKey] = useState<string | null>(null);
   const [loadingNext, setLoadingNext] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
 
@@ -104,7 +104,10 @@ export default function ReaderPage() {
   const [showChapterDrawer, setShowChapterDrawer] = useState(false);
   const [showCommentsModal, setShowCommentsModal] = useState(false);
   const [reportChapterTarget, setReportChapterTarget] = useState<{ id: string; label: string } | null>(null);
-  const [allChapters, setAllChapters] = useState<ChapterSummary[]>([]);
+  const [chaptersCache, setChaptersCache] = useState<{ key: string; items: ChapterSummary[] }>({
+    key: '',
+    items: [],
+  });
   const [chapterFilter, setChapterFilter] = useState('');
   const [submittingComment, setSubmittingComment] = useState(false);
   const [loadingMoreComments, setLoadingMoreComments] = useState(false);
@@ -137,24 +140,32 @@ export default function ReaderPage() {
   const anyOverlayOpen = Boolean(
     showSettings || showChapterDrawer || showCommentsModal || reportChapterTarget,
   );
-  autoScrollSpeedRef.current = settings.autoScrollSpeed;
-  canAutoLoadNextRef.current = Boolean(
+  const canAutoLoadNext = Boolean(
     settings.autoLoadNext &&
     lastBlock &&
     !lastBlock.detail.isLocked &&
     lastBlock.detail.navigation.next &&
     !isNavTargetLocked(lastBlock.detail.navigation.next),
   );
+  const chaptersCacheKey = `${activeChapter?.comic.id ?? ''}:${accessToken ?? ''}`;
+  const allChapters = chaptersCache.key === chaptersCacheKey ? chaptersCache.items : [];
+
+  const chapterFetchKey =
+    chapterIdParam && isHydrated
+      ? `${chapterIdParam}:${user?.id ?? 'guest'}:${accessToken ?? ''}`
+      : null;
+  const loading = !isHydrated || (Boolean(chapterFetchKey) && loadedChapterKey !== chapterFetchKey);
+
+  useEffect(() => {
+    autoScrollSpeedRef.current = settings.autoScrollSpeed;
+    canAutoLoadNextRef.current = canAutoLoadNext;
+  }, [settings.autoScrollSpeed, canAutoLoadNext]);
 
   useEffect(() => {
     if ((activeChapter?.isLocked || anyOverlayOpen) && settings.autoScrollSpeed > 0) {
       useReaderSettingsStore.getState().update({ autoScrollSpeed: 0 });
     }
   }, [activeChapter?.isLocked, anyOverlayOpen, settings.autoScrollSpeed]);
-
-  useEffect(() => {
-    setAllChapters([]);
-  }, [activeChapter?.comic.id, accessToken]);
 
   const fetchChapterBlock = useCallback(
     async (id: string, signal?: AbortSignal): Promise<LoadedChapterBlock> => {
@@ -192,13 +203,10 @@ export default function ReaderPage() {
   );
 
   useEffect(() => {
-    if (!chapterIdParam || !isHydrated) return;
+    if (!chapterIdParam || !isHydrated || !chapterFetchKey) return;
     const controller = new AbortController();
-    setLoading(true);
-    setBlocks([]);
     lastSavedRef.current = '';
     loadingNextRef.current = false;
-    setLoadingNext(false);
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -219,11 +227,14 @@ export default function ReaderPage() {
         if (!controller.signal.aborted) setBlocks([]);
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoadingNext(false);
+          setLoadedChapterKey(chapterFetchKey);
+        }
       });
 
     return () => controller.abort();
-  }, [chapterIdParam, isHydrated, user?.id, fetchChapterBlock]);
+  }, [chapterIdParam, isHydrated, chapterFetchKey, fetchChapterBlock]);
 
   // Save reading history
   const saveProgress = useCallback(
@@ -549,7 +560,7 @@ export default function ReaderPage() {
           `/comics/${activeChapter.comic.id}/chapters`,
           { token: accessToken },
         );
-        setAllChapters(res.data || []);
+        setChaptersCache({ key: chaptersCacheKey, items: res.data || [] });
       } catch {
         // Ignore
       }
@@ -567,7 +578,7 @@ export default function ReaderPage() {
       await api.post(`/chapters/${activeChapter.id}/unlock`, {}, { token: accessToken });
       toast.success(`Đã mở khóa Chương ${activeChapter.number}!`);
       await fetchProfile();
-      setAllChapters([]);
+      setChaptersCache({ key: '', items: [] });
       const unlockedBlock = await fetchChapterBlock(activeChapter.id);
       setBlocks([unlockedBlock]);
     } catch (err) {

@@ -27,7 +27,7 @@ function DiscoveryContent() {
   const [genres, setGenres] = useState<GenreItem[]>([]);
   const [comics, setComics] = useState<ComicSummary[]>([]);
   const [meta, setMeta] = useState<PaginationMeta | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [showFilters, setShowFilters] = useState(false);
 
   const [searchInput, setSearchInput] = useState(searchParams.get('search') || '');
@@ -64,9 +64,11 @@ function DiscoveryContent() {
     return () => controller.abort();
   }, []);
 
+  const fetchKey = `${page}:${sort}:${debouncedSearch}:${includeGenres.join(',')}:${excludeGenres.join(',')}:${selectedType}:${selectedStatus}:${selectedRating}`;
+  const loading = loadedKey !== fetchKey;
+
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true);
 
     const apiParams = new URLSearchParams();
     apiParams.set('page', String(page));
@@ -108,11 +110,11 @@ function DiscoveryContent() {
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) setLoadedKey(fetchKey);
       });
 
     return () => controller.abort();
-  }, [page, sort, debouncedSearch, includeGenres, excludeGenres, selectedType, selectedStatus, selectedRating, router]);
+  }, [page, sort, debouncedSearch, includeGenres, excludeGenres, selectedType, selectedStatus, selectedRating, fetchKey, router]);
 
   // Tri-state genre click: neutral -> include -> exclude -> neutral
   const cycleGenre = (slug: string) => {

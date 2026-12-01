@@ -17,26 +17,51 @@ export default function StudioNewsPage() {
   const { accessToken } = useAuthStore();
   const { toast } = useToast();
   const [articles, setArticles] = useState<NewsItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedToken, setLoadedToken] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  const loading = Boolean(accessToken && loadedToken !== accessToken);
+
   const load = useCallback(async () => {
     if (!accessToken) return;
-    setLoading(true);
     try {
       const res = await api.get<{ data: NewsItem[] }>('/news/studio?limit=30', { token: accessToken });
       setArticles(res.data || []);
-    } catch {
+    } catch (err) {
       setArticles([]);
+      toast.error(err instanceof ApiError ? err.message : 'Không thể tải danh sách bài viết');
     } finally {
-      setLoading(false);
+      setLoadedToken(accessToken);
     }
-  }, [accessToken]);
+  }, [accessToken, toast]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    if (!accessToken) return;
+    const controller = new AbortController();
+    api
+      .get<{ data: NewsItem[] }>('/news/studio?limit=30', {
+        token: accessToken,
+        signal: controller.signal,
+      })
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setArticles(res.data || []);
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setArticles([]);
+          toast.error(err instanceof ApiError ? err.message : 'Không thể tải danh sách bài viết');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoadedToken(accessToken);
+        }
+      });
+    return () => controller.abort();
+  }, [accessToken, toast]);
 
   const handleDelete = async () => {
     if (!accessToken || !deleteId) return;

@@ -125,3 +125,51 @@ export enum AuthorApplicationStatus {
   APPROVED = 'APPROVED',
   REJECTED = 'REJECTED',
 }
+
+export enum SubscriptionTier {
+  FREE = 'FREE',
+  PLUS = 'PLUS',
+  PRO = 'PRO',
+  ULTRA = 'ULTRA',
+}
+
+export enum BillingCycle {
+  MONTHLY = 'MONTHLY',
+  ANNUAL = 'ANNUAL',
+}
+
+export enum SubscriptionStatus {
+  TRIALING = 'TRIALING',
+  ACTIVE = 'ACTIVE',
+  PAST_DUE = 'PAST_DUE',
+  CANCELLED = 'CANCELLED',
+  EXPIRED = 'EXPIRED',
+}
+
+export enum SubscriptionRolloutMode {
+  DISABLED = 'DISABLED',
+  PREVIEW = 'PREVIEW',
+  SANDBOX = 'SANDBOX',
+  LIVE = 'LIVE',
+}
+
+export enum DepositOrderStatus {
+  PENDING = 'PENDING',
+  COMPLETED = 'COMPLETED',
+  FAILED = 'FAILED',
+  EXPIRED = 'EXPIRED',
+}
+
+export enum WithdrawalStatus {
+  PENDING = 'PENDING',
+  PROCESSING = 'PROCESSING',
+  COMPLETED = 'COMPLETED',
+  REJECTED = 'REJECTED',
+  CANCELLED = 'CANCELLED',
+}
+
+export enum PayoutMethod {
+  BANK_TRANSFER = 'BANK_TRANSFER',
+  E_WALLET = 'E_WALLET',
+}
+

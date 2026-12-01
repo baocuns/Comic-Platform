@@ -2,8 +2,34 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
-import { Users, BookOpen, Eye, ShieldAlert, Tags, Sliders, Plus, Trash2, UserCheck, Flag } from 'lucide-react';
-import { UserRole, type GenreItem } from 'shared';
+import {
+  Users,
+  BookOpen,
+  Eye,
+  ShieldAlert,
+  Tags,
+  Sliders,
+  Plus,
+  Trash2,
+  UserCheck,
+  Flag,
+  Crown,
+  Banknote,
+  CheckCircle2,
+  XCircle,
+} from 'lucide-react';
+import {
+  GAMIFICATION_CONFIG_BOUNDS,
+  SUBSCRIPTION_PLAN_CATALOG,
+  SubscriptionRolloutMode,
+  SubscriptionTier,
+  UserRole,
+  WithdrawalStatus,
+  type AdminSubscriptionOverviewResponse,
+  type AdminWithdrawalItem,
+  type GenreItem,
+  type SystemSubscriptionFlags,
+} from 'shared';
 import { api, ApiError } from '@/lib/api-client';
 import { useAuthStore } from '@/stores/auth-store';
 import { useToast } from '@/components/providers/toast-provider';
@@ -17,22 +43,7 @@ import { Input } from '@/components/ui/input';
 import { Avatar } from '@/components/ui/avatar';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 
-const CONFIG_BOUNDS: Record<string, { min: number; max: number }> = {
-  xp_daily_login: { min: 0, max: 100_000 },
-  coin_daily_login: { min: 0, max: 100_000 },
-  xp_streak_bonus: { min: 0, max: 100_000 },
-  coin_streak_7_bonus: { min: 0, max: 100_000 },
-  streak_max_days: { min: 1, max: 365 },
-  xp_read_chapter: { min: 0, max: 100_000 },
-  coin_read_chapter: { min: 0, max: 100_000 },
-  xp_comment: { min: 0, max: 100_000 },
-  xp_rate: { min: 0, max: 100_000 },
-  coin_rate: { min: 0, max: 100_000 },
-  xp_bookmark: { min: 0, max: 100_000 },
-  coin_level_up: { min: 0, max: 100_000 },
-  coin_welcome: { min: 0, max: 100_000 },
-  author_revenue_percent: { min: 0, max: 100 },
-};
+const CONFIG_BOUNDS = GAMIFICATION_CONFIG_BOUNDS;
 
 interface AdminOverview {
   totalUsers: number;
@@ -70,7 +81,7 @@ export default function AdminDashboardPage() {
   const { user, accessToken } = useAuthStore();
   const { toast } = useToast();
 
-  const [tab, setTab] = useState<'users' | 'genres' | 'gamification'>('users');
+  const [tab, setTab] = useState<'users' | 'genres' | 'gamification' | 'subscriptions' | 'withdrawals'>('users');
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [userSearch, setUserSearch] = useState('');
@@ -83,6 +94,13 @@ export default function AdminDashboardPage() {
   const [deleteGenreTarget, setDeleteGenreTarget] = useState<GenreItem | null>(null);
   const [deletingGenre, setDeletingGenre] = useState(false);
 
+  // Subscriptions & Withdrawals admin state
+  const [subOverview, setSubOverview] = useState<AdminSubscriptionOverviewResponse | null>(null);
+  const [savingSubConfig, setSavingSubConfig] = useState(false);
+  const [withdrawals, setWithdrawals] = useState<AdminWithdrawalItem[]>([]);
+  const [wdFilter, setWdFilter] = useState<string>('ALL');
+  const [reviewingWdId, setReviewingWdId] = useState<string | null>(null);
+
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearch(userSearch.trim());
@@ -90,36 +108,70 @@ export default function AdminDashboardPage() {
     return () => clearTimeout(timer);
   }, [userSearch]);
 
+  const fetchAdminData = useCallback(async (signal?: AbortSignal) => {
+    if (!accessToken) return null;
+    const [ov, us, gn, cfg, subOv, wds] = await Promise.all([
+      api.get<{ data: AdminOverview }>('/admin/overview', { token: accessToken, signal }),
+      api.get<{ data: AdminUserRow[] }>(`/admin/users?search=${encodeURIComponent(debouncedSearch)}`, {
+        token: accessToken,
+        signal,
+      }),
+      api.get<{ data: GenreItem[] }>('/genres?all=true', { token: accessToken, signal }),
+      api.get<{ data: ConfigRow[] }>('/gamification/config', { token: accessToken, signal }),
+      api.get<{ data: AdminSubscriptionOverviewResponse }>('/subscriptions/admin/overview', {
+        token: accessToken,
+        signal,
+      }),
+      api.get<{ data: AdminWithdrawalItem[] }>(
+        `/wallet/admin/withdrawals?status=${encodeURIComponent(wdFilter)}`,
+        { token: accessToken, signal },
+      ),
+    ]);
+    return {
+      overview: ov.data,
+      users: us.data || [],
+      genres: gn.data || [],
+      configs: cfg.data || [],
+      subOverview: subOv.data,
+      withdrawals: wds.data || [],
+    };
+  }, [accessToken, debouncedSearch, wdFilter]);
+
   const loadAll = useCallback(async (signal?: AbortSignal) => {
-    if (!accessToken) return;
     try {
-      const [ov, us, gn, cfg] = await Promise.all([
-        api.get<{ data: AdminOverview }>('/admin/overview', { token: accessToken, signal }),
-        api.get<{ data: AdminUserRow[] }>(`/admin/users?search=${encodeURIComponent(debouncedSearch)}`, {
-          token: accessToken,
-          signal,
-        }),
-        api.get<{ data: GenreItem[] }>('/genres?all=true', { token: accessToken, signal }),
-        api.get<{ data: ConfigRow[] }>('/gamification/config', { token: accessToken, signal }),
-      ]);
-      if (!signal?.aborted) {
-        setOverview(ov.data);
-        setUsers(us.data || []);
-        setGenres(gn.data || []);
-        setConfigs(cfg.data || []);
+      const data = await fetchAdminData(signal);
+      if (data && !signal?.aborted) {
+        setOverview(data.overview);
+        setUsers(data.users);
+        setGenres(data.genres);
+        setConfigs(data.configs);
+        setSubOverview(data.subOverview);
+        setWithdrawals(data.withdrawals);
       }
     } catch {
       // Ignore
     }
-  }, [accessToken, debouncedSearch]);
+  }, [fetchAdminData]);
 
   useEffect(() => {
-    if (user?.role === 'ADMIN') {
-      const controller = new AbortController();
-      loadAll(controller.signal);
-      return () => controller.abort();
-    }
-  }, [user?.role, loadAll]);
+    if (user?.role !== 'ADMIN' || !accessToken) return;
+    const controller = new AbortController();
+    fetchAdminData(controller.signal)
+      .then((data) => {
+        if (data && !controller.signal.aborted) {
+          setOverview(data.overview);
+          setUsers(data.users);
+          setGenres(data.genres);
+          setConfigs(data.configs);
+          setSubOverview(data.subOverview);
+          setWithdrawals(data.withdrawals);
+        }
+      })
+      .catch(() => {
+        // Ignore
+      });
+    return () => controller.abort();
+  }, [user?.role, accessToken, fetchAdminData]);
 
   if (user?.role !== 'ADMIN') {
     return (
@@ -230,6 +282,48 @@ export default function AdminDashboardPage() {
     }
   };
 
+  const handleUpdateSubscriptionFlags = async (patch: Partial<SystemSubscriptionFlags>) => {
+    if (!accessToken || savingSubConfig) return;
+    setSavingSubConfig(true);
+    try {
+      await api.patch('/subscriptions/admin/config', patch, { token: accessToken });
+      toast.success('Đã cập nhật cấu hình gói thành viên & ví Xu');
+      await loadAll();
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Cập nhật thất bại');
+    } finally {
+      setSavingSubConfig(false);
+    }
+  };
+
+  const handleReviewWithdrawal = async (id: string, action: 'APPROVE' | 'REJECT') => {
+    if (!accessToken || reviewingWdId) return;
+    setReviewingWdId(id);
+    try {
+      await api.patch(
+        `/wallet/admin/withdrawals/${id}/review`,
+        {
+          action,
+          note:
+            action === 'APPROVE'
+              ? 'Đã đối soát doanh thu và giải ngân qua chuyển khoản'
+              : 'Thông tin đối soát chưa hợp lệ, đã hoàn trả 100% Xu doanh thu',
+        },
+        { token: accessToken },
+      );
+      toast.success(
+        action === 'APPROVE'
+          ? 'Đã duyệt giải ngân yêu cầu rút tiền!'
+          : 'Đã từ chối và hoàn Xu về ví doanh thu của tác giả',
+      );
+      await loadAll();
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Xử lý yêu cầu thất bại');
+    } finally {
+      setReviewingWdId(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div>
@@ -315,6 +409,13 @@ export default function AdminDashboardPage() {
           { value: 'users', label: 'Người dùng', icon: <Users className="h-4 w-4" /> },
           { value: 'genres', label: 'Thể loại', icon: <Tags className="h-4 w-4" /> },
           { value: 'gamification', label: 'Cấu hình Tu Luyện', icon: <Sliders className="h-4 w-4" /> },
+          { value: 'subscriptions', label: 'Gói thành viên', icon: <Crown className="h-4 w-4" /> },
+          {
+            value: 'withdrawals',
+            label: 'Duyệt rút tiền',
+            icon: <Banknote className="h-4 w-4" />,
+            badge: subOverview?.stats.pendingWithdrawalsCount || undefined,
+          },
         ]}
       />
 
@@ -468,6 +569,309 @@ export default function AdminDashboardPage() {
             })}
           </div>
         </Card>
+      )}
+
+      {tab === 'subscriptions' && subOverview && (
+        <div className="space-y-5">
+          {/* Stats Strip */}
+          <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <p className="text-xs text-[var(--text-muted)]">Tổng hội viên trả phí</p>
+              <p className="mt-1 text-2xl font-bold text-[var(--text-primary)] tabular-nums">
+                {subOverview.stats.totalSubscribers}
+              </p>
+            </div>
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <p className="text-xs text-[var(--text-muted)]">Phân bổ Plus / Pro / Ultra</p>
+              <p className="mt-1 text-xl font-bold text-[var(--text-primary)] tabular-nums">
+                {subOverview.stats.activeByTier[SubscriptionTier.PLUS]} /{' '}
+                {subOverview.stats.activeByTier[SubscriptionTier.PRO]} /{' '}
+                {subOverview.stats.activeByTier[SubscriptionTier.ULTRA]}
+              </p>
+            </div>
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <p className="text-xs text-[var(--text-muted)]">Danh sách chờ mở bán</p>
+              <p className="mt-1 text-2xl font-bold text-[var(--accent-primary)] tabular-nums">
+                {subOverview.stats.waitlistCount}
+              </p>
+            </div>
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <p className="text-xs text-[var(--text-muted)]">Rút tiền chờ duyệt</p>
+              <p className="mt-1 text-xl font-bold text-[var(--accent-warm)] tabular-nums">
+                {subOverview.stats.pendingWithdrawalsCount} ({subOverview.stats.pendingWithdrawalsCoins.toLocaleString('vi-VN')} Xu)
+              </p>
+            </div>
+          </div>
+
+          {/* Rollout Mode & Feature Flags */}
+          <Card className="space-y-5">
+            <div className="border-b border-[var(--border-subtle)] pb-3">
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                Công tắc kích hoạt hệ thống gói thành viên & Ví Xu
+              </h3>
+              <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                Chuyển đổi trạng thái mở bán Plus · Pro · Ultra theo thời gian thực mà không cần triển khai lại mã nguồn.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-xs font-semibold text-[var(--text-secondary)]">Chế độ vận hành gói thành viên</p>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                {(
+                  [
+                    { mode: SubscriptionRolloutMode.DISABLED, label: 'Tắt (Disabled)', desc: 'Ẩn thanh toán, giữ mặc định Free' },
+                    { mode: SubscriptionRolloutMode.PREVIEW, label: 'Xem trước (Preview)', desc: 'Hiển thị bảng giá & danh sách chờ' },
+                    { mode: SubscriptionRolloutMode.SANDBOX, label: 'Thử nghiệm (Sandbox)', desc: 'Cho phép kích hoạt & gia hạn giả lập' },
+                    { mode: SubscriptionRolloutMode.LIVE, label: 'Chính thức (Live)', desc: 'Mở bán chính thức toàn hệ thống' },
+                  ] as const
+                ).map((item) => {
+                  const active = subOverview.flags.mode === item.mode;
+                  return (
+                    <button
+                      key={item.mode}
+                      type="button"
+                      disabled={savingSubConfig}
+                      onClick={() => handleUpdateSubscriptionFlags({ mode: item.mode })}
+                      className={`text-left rounded-xl border p-3 transition-colors cursor-pointer ${
+                        active
+                          ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]/50'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]'
+                      }`}
+                    >
+                      <p className="text-xs font-bold text-[var(--text-primary)]">{item.label}</p>
+                      <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{item.desc}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 border-t border-[var(--border-subtle)] pt-4 md:grid-cols-2">
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-[var(--text-secondary)]">Bật / Tắt từng hạng gói</p>
+                <div className="flex flex-wrap gap-2">
+                  {[SubscriptionTier.PLUS, SubscriptionTier.PRO, SubscriptionTier.ULTRA].map((t) => {
+                    const enabled = subOverview.flags.enabledTiers[t];
+                    return (
+                      <Button
+                        key={t}
+                        size="xs"
+                        variant={enabled ? 'primary' : 'outline'}
+                        disabled={savingSubConfig}
+                        onClick={() =>
+                          handleUpdateSubscriptionFlags({
+                            enabledTiers: {
+                              ...subOverview.flags.enabledTiers,
+                              [t]: !enabled,
+                            },
+                          })
+                        }
+                      >
+                        {SUBSCRIPTION_PLAN_CATALOG[t].name}: {enabled ? 'Đang bật' : 'Đang tắt'}
+                      </Button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-[var(--text-secondary)]">Kiểm soát dòng tiền Ví Xu</p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="xs"
+                    variant={subOverview.flags.depositsEnabled ? 'primary' : 'outline'}
+                    disabled={savingSubConfig}
+                    onClick={() =>
+                      handleUpdateSubscriptionFlags({
+                        depositsEnabled: !subOverview.flags.depositsEnabled,
+                      })
+                    }
+                  >
+                    Nạp Xu: {subOverview.flags.depositsEnabled ? 'Đang mở' : 'Đang khóa'}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant={subOverview.flags.withdrawalsEnabled ? 'primary' : 'outline'}
+                    disabled={savingSubConfig}
+                    onClick={() =>
+                      handleUpdateSubscriptionFlags({
+                        withdrawalsEnabled: !subOverview.flags.withdrawalsEnabled,
+                      })
+                    }
+                  >
+                    Rút doanh thu tác giả: {subOverview.flags.withdrawalsEnabled ? 'Đang mở' : 'Đang khóa'}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </Card>
+
+          {/* Active Subscribers List */}
+          <Card padded={false} className="overflow-hidden">
+            <div className="border-b border-[var(--border-subtle)] px-5 py-3.5">
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                Hội viên đang hoạt động ({subOverview.subscribers.length})
+              </h3>
+            </div>
+            {subOverview.subscribers.length === 0 ? (
+              <div className="px-5 py-8 text-center text-xs text-[var(--text-muted)]">
+                Chưa có tài khoản nào đăng ký gói trả phí.
+              </div>
+            ) : (
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {subOverview.subscribers.map((row) => (
+                  <div key={row.subscription.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs">
+                    <div>
+                      <p className="font-bold text-[var(--text-primary)]">
+                        {row.displayName} <span className="font-normal text-[var(--text-muted)]">@{row.username}</span>
+                      </p>
+                      <p className="text-[var(--text-muted)]">{row.email} · {row.role}</p>
+                    </div>
+                    <div className="text-right tabular-nums">
+                      <p className="font-bold text-[var(--accent-primary)]">
+                        {SUBSCRIPTION_PLAN_CATALOG[row.subscription.tier].name} · {row.subscription.billingCycle}
+                      </p>
+                      <p className="text-[var(--text-muted)]">
+                        Hết hạn {formatDate(row.subscription.currentPeriodEnd)} · {row.subscription.provider}
+                      </p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {tab === 'withdrawals' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-[var(--text-secondary)]">
+              Đối soát yêu cầu rút doanh thu chương VIP của Tác giả. Từ chối sẽ tự động hoàn trả 100% Xu tạm giữ.
+            </p>
+            <select
+              value={wdFilter}
+              onChange={(e) => setWdFilter(e.target.value)}
+              className="h-9 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-xs font-semibold"
+            >
+              <option value="ALL">Tất cả trạng thái</option>
+              <option value={WithdrawalStatus.PENDING}>Chờ duyệt</option>
+              <option value={WithdrawalStatus.COMPLETED}>Đã giải ngân</option>
+              <option value={WithdrawalStatus.REJECTED}>Đã từ chối</option>
+              <option value={WithdrawalStatus.CANCELLED}>Tác giả đã hủy</option>
+            </select>
+          </div>
+
+          <Card padded={false} className="overflow-hidden">
+            {withdrawals.length === 0 ? (
+              <div className="px-5 py-10 text-center text-xs text-[var(--text-muted)]">
+                Không có yêu cầu rút tiền nào trong bộ lọc hiện tại.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                      <th className="px-5 py-2.5 font-medium">Tác giả</th>
+                      <th className="px-4 py-2.5 font-medium">Tài khoản nhận</th>
+                      <th className="px-4 py-2.5 font-medium text-right">Rút / Phí</th>
+                      <th className="px-4 py-2.5 font-medium text-right">Thực chi VND</th>
+                      <th className="px-4 py-2.5 font-medium">Trạng thái</th>
+                      <th className="px-5 py-2.5 font-medium text-right">Xử lý</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)] tabular-nums">
+                    {withdrawals.map((wd) => {
+                      const isPending =
+                        wd.status === WithdrawalStatus.PENDING || wd.status === WithdrawalStatus.PROCESSING;
+                      return (
+                        <tr key={wd.id} className="hover:bg-[var(--bg-subtle)]/40">
+                          <td className="px-5 py-3">
+                            <p className="font-bold text-[var(--text-primary)]">{wd.user.displayName}</p>
+                            <p className="text-[11px] text-[var(--text-muted)]">
+                              @{wd.user.username} · {formatDate(wd.createdAt)}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3">
+                            <p className="font-semibold text-[var(--text-primary)]">
+                              {wd.payoutAccount.providerName} · {wd.payoutAccount.accountNumberMasked}
+                            </p>
+                            <p className="text-[11px] text-[var(--text-muted)]">{wd.payoutAccount.accountHolder}</p>
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <p className="font-bold text-[var(--text-primary)]">
+                              {wd.grossCoins.toLocaleString('vi-VN')} Xu
+                            </p>
+                            <p className="text-[11px] text-[var(--text-muted)]">
+                              Phí {wd.feeCoins} Xu ({wd.feePercent}%)
+                            </p>
+                          </td>
+                          <td className="px-4 py-3 text-right font-bold text-[var(--success)]">
+                            {wd.netVnd.toLocaleString('vi-VN')}đ
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`font-semibold ${
+                                wd.status === WithdrawalStatus.COMPLETED
+                                  ? 'text-[var(--success)]'
+                                  : wd.status === WithdrawalStatus.PENDING || wd.status === WithdrawalStatus.PROCESSING
+                                    ? 'text-[var(--warning)]'
+                                    : 'text-[var(--danger)]'
+                              }`}
+                            >
+                              {wd.status === WithdrawalStatus.PENDING
+                                ? 'Chờ duyệt'
+                                : wd.status === WithdrawalStatus.PROCESSING
+                                  ? 'Đang xử lý'
+                                  : wd.status === WithdrawalStatus.COMPLETED
+                                    ? 'Đã giải ngân'
+                                    : wd.status === WithdrawalStatus.REJECTED
+                                      ? 'Đã từ chối'
+                                      : 'Tác giả đã hủy'}
+                            </span>
+                            {wd.reviewNote && (
+                              <p className="text-[11px] text-[var(--text-muted)] max-w-48 truncate">
+                                {wd.reviewNote}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-5 py-3 text-right">
+                            {isPending ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <Button
+                                  size="xs"
+                                  variant="primary"
+                                  isLoading={reviewingWdId === wd.id}
+                                  onClick={() => handleReviewWithdrawal(wd.id, 'APPROVE')}
+                                >
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                  <span>Duyệt giải ngân</span>
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="danger"
+                                  disabled={reviewingWdId === wd.id}
+                                  onClick={() => handleReviewWithdrawal(wd.id, 'REJECT')}
+                                >
+                                  <XCircle className="h-3.5 w-3.5" />
+                                  <span>Từ chối</span>
+                                </Button>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                {wd.providerRef || 'Đã xong'}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+        </div>
       )}
 
       <ConfirmDialog

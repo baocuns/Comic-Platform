@@ -11,13 +11,7 @@ import { useAuthStore } from '@/stores/auth-store';
 import { COMIC_TYPE_LABEL, formatCompactNumber } from '@/lib/format';
 
 export function SearchModal() {
-  const router = useRouter();
-  const { isOpen, close, recentQueries, addRecent, clearRecent } = useSearchStore();
-  const { accessToken } = useAuthStore();
-  const [query, setQuery] = useState('');
-  const [results, setResults] = useState<ComicSummary[]>([]);
-  const [loading, setLoading] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const { isOpen, close } = useSearchStore();
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -32,25 +26,31 @@ export function SearchModal() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen, close]);
 
-  useEffect(() => {
-    if (isOpen) {
-      setTimeout(() => inputRef.current?.focus(), 40);
-    } else {
-      setQuery('');
-      setResults([]);
-    }
-  }, [isOpen]);
+  if (!isOpen) return null;
+  return <SearchModalDialog />;
+}
+
+function SearchModalDialog() {
+  const router = useRouter();
+  const { close, recentQueries, addRecent, clearRecent } = useSearchStore();
+  const { accessToken } = useAuthStore();
+  const [query, setQuery] = useState('');
+  const [searchResult, setSearchResult] = useState<{ query: string; items: ComicSummary[] }>({
+    query: '',
+    items: [],
+  });
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!isOpen) return;
-    const trimmed = query.trim();
-    if (trimmed.length < 2) {
-      setResults([]);
-      setLoading(false);
-      return;
-    }
+    const timer = setTimeout(() => inputRef.current?.focus(), 40);
+    return () => clearTimeout(timer);
+  }, []);
 
-    setLoading(true);
+  const trimmed = query.trim();
+
+  useEffect(() => {
+    if (trimmed.length < 2) return;
+
     const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
@@ -59,15 +59,11 @@ export function SearchModal() {
           { signal: controller.signal },
         );
         if (!controller.signal.aborted) {
-          setResults(res.data || []);
+          setSearchResult({ query: trimmed, items: res.data || [] });
         }
       } catch {
         if (!controller.signal.aborted) {
-          setResults([]);
-        }
-      } finally {
-        if (!controller.signal.aborted) {
-          setLoading(false);
+          setSearchResult({ query: trimmed, items: [] });
         }
       }
     }, 220);
@@ -76,13 +72,13 @@ export function SearchModal() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [query, isOpen]);
+  }, [trimmed]);
 
-  if (!isOpen) return null;
+  const loading = trimmed.length >= 2 && searchResult.query !== trimmed;
+  const results = trimmed.length >= 2 && searchResult.query === trimmed ? searchResult.items : [];
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = query.trim();
     if (!trimmed) return;
     addRecent(trimmed);
     if (accessToken) {

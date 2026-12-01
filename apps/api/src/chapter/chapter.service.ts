@@ -15,12 +15,19 @@ import {
   UserRole,
 } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
+import {
+  MAX_SAFE_COIN_BALANCE,
+  calculateDiscountedChapterUnlock,
+  clampSafeBalance,
+  validateChapterPrice,
+} from 'shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
 import { StorageService } from '../storage/storage.service';
 import { ModerationService } from '../moderation/moderation.service';
 import { GamificationService } from '../gamification/gamification.service';
 import { NotificationService } from '../notification/notification.service';
+import { SubscriptionService } from '../subscription/subscription.service';
 import { CreateChapterDto, UpdateChapterDto } from './dto/chapter.dto';
 
 @Injectable()
@@ -34,6 +41,7 @@ export class ChapterService {
     private readonly moderationService: ModerationService,
     private readonly gamification: GamificationService,
     private readonly notificationService: NotificationService,
+    private readonly subscriptionService: SubscriptionService,
   ) {}
 
   async create(comicId: string, userId: string, role: UserRole, dto: CreateChapterDto) {
@@ -51,7 +59,11 @@ export class ChapterService {
     }
 
     const isPremium = Boolean(dto.isPremium);
-    const priceCoins = isPremium ? Math.max(1, dto.priceCoins ?? 10) : 0;
+    const priceValidation = validateChapterPrice(isPremium, isPremium ? (dto.priceCoins ?? 10) : 0);
+    if (!priceValidation.valid) {
+      throw new BadRequestException(priceValidation.error);
+    }
+    const priceCoins = priceValidation.priceCoins;
 
     const chapter = await this.prisma.chapter.create({
       data: {
@@ -547,111 +559,164 @@ export class ChapterService {
       return { unlocked: true, coinsSpent: 0 };
     }
 
-    const txResult = await this.prisma.$transaction(async (tx) => {
-      const lockIds = Array.from(new Set([userId, chapterMeta.comic.authorId])).sort();
-      for (const uid of lockIds) {
-        await tx.$queryRaw`SELECT id FROM users WHERE id = ${uid}::uuid FOR UPDATE`;
-      }
+    await this.gamification.ensureConfigFresh();
+    const [buyerEntitlements, authorEntitlements] = await Promise.all([
+      this.subscriptionService.getEffectiveEntitlements(userId),
+      this.subscriptionService.getEffectiveEntitlements(chapterMeta.comic.authorId),
+    ]);
 
-      const chapter = await tx.chapter.findUnique({
-        where: { id: chapterId },
-        include: {
-          comic: {
-            select: {
-              id: true,
-              title: true,
-              slug: true,
-              authorId: true,
-              deletedAt: true,
-              approvalStatus: true,
-              status: true,
+    let txResult: {
+      unlocked: boolean;
+      coinsSpent: number;
+      alreadyUnlocked?: boolean;
+      remainingCoins?: number;
+      authorShare: number;
+      notifyAuthor: boolean;
+      authorId?: string;
+      chapterNumber?: number;
+      comicTitle?: string;
+    };
+
+    try {
+      txResult = await this.prisma.$transaction(async (tx) => {
+        const lockIds = Array.from(new Set([userId, chapterMeta.comic.authorId])).sort();
+        for (const uid of lockIds) {
+          await tx.$queryRaw`SELECT id FROM users WHERE id = ${uid}::uuid FOR UPDATE`;
+        }
+
+        const chapter = await tx.chapter.findUnique({
+          where: { id: chapterId },
+          include: {
+            comic: {
+              select: {
+                id: true,
+                title: true,
+                slug: true,
+                authorId: true,
+                deletedAt: true,
+                approvalStatus: true,
+                status: true,
+              },
             },
           },
-        },
-      });
-      if (!chapter || chapter.deletedAt || chapter.comic.deletedAt) {
-        throw new NotFoundException('Không tìm thấy chương truyện');
-      }
-      const txNow = new Date();
-      if (
-        chapter.comic.status === ComicStatus.DRAFT ||
-        chapter.approvalStatus !== ApprovalStatus.APPROVED ||
-        chapter.comic.approvalStatus !== ApprovalStatus.APPROVED ||
-        (chapter.scheduledAt && chapter.scheduledAt > txNow)
-      ) {
-        throw new NotFoundException('Chương truyện chưa được xuất bản');
-      }
-
-      if (!chapter.isPremium || chapter.priceCoins <= 0 || chapter.comic.authorId === userId) {
-        return { unlocked: true, coinsSpent: 0, authorShare: 0, notifyAuthor: false as const };
-      }
-
-      const existing = await tx.chapterUnlock.findUnique({
-        where: { userId_chapterId: { userId, chapterId } },
-      });
-      if (existing) {
-        return {
-          unlocked: true,
-          coinsSpent: 0,
-          alreadyUnlocked: true,
-          authorShare: 0,
-          notifyAuthor: false as const,
-        };
-      }
-
-      const revPercent = Math.min(
-        100,
-        Math.max(0, this.gamification.getConfigValue('author_revenue_percent', 70)),
-      );
-      const authorShare = Math.floor((chapter.priceCoins * revPercent) / 100);
-
-      const remainingCoins = await this.gamification.spendCoins(
-        tx,
-        userId,
-        chapter.priceCoins,
-        'unlock_chapter',
-        chapterId,
-        `Mở khóa Chương ${chapter.number} — ${chapter.comic.title}`,
-      );
-
-      await tx.chapterUnlock.create({
-        data: {
-          userId,
-          chapterId,
-          coinsSpent: chapter.priceCoins,
-        },
-      });
-
-      if (authorShare > 0 && chapter.comic.authorId !== userId) {
-        const authorUpdated = await tx.user.update({
-          where: { id: chapter.comic.authorId },
-          data: { coins: { increment: authorShare } },
-          select: { coins: true },
         });
-        await tx.rewardTransaction.create({
+        if (!chapter || chapter.deletedAt || chapter.comic.deletedAt) {
+          throw new NotFoundException('Không tìm thấy chương truyện');
+        }
+        const txNow = new Date();
+        if (
+          chapter.comic.status === ComicStatus.DRAFT ||
+          chapter.approvalStatus !== ApprovalStatus.APPROVED ||
+          chapter.comic.approvalStatus !== ApprovalStatus.APPROVED ||
+          (chapter.scheduledAt && chapter.scheduledAt > txNow)
+        ) {
+          throw new NotFoundException('Chương truyện chưa được xuất bản');
+        }
+
+        if (!chapter.isPremium || chapter.priceCoins <= 0 || chapter.comic.authorId === userId) {
+          return { unlocked: true, coinsSpent: 0, authorShare: 0, notifyAuthor: false as const };
+        }
+
+        const existing = await tx.chapterUnlock.findUnique({
+          where: { userId_chapterId: { userId, chapterId } },
+        });
+        if (existing) {
+          return {
+            unlocked: true,
+            coinsSpent: 0,
+            alreadyUnlocked: true,
+            authorShare: 0,
+            notifyAuthor: false as const,
+          };
+        }
+
+        const revPercent = this.gamification.getConfigValue('author_revenue_percent', 70);
+        const quote = calculateDiscountedChapterUnlock({
+          basePriceCoins: chapter.priceCoins,
+          buyerEntitlements,
+          authorEntitlements,
+          defaultAuthorRevenuePercent: revPercent,
+        });
+
+        const remainingCoins =
+          quote.buyerCoinsToPay > 0
+            ? await this.gamification.spendCoins(
+                tx,
+                userId,
+                quote.buyerCoinsToPay,
+                'unlock_chapter',
+                chapterId,
+                quote.discountPercentApplied > 0
+                  ? `Mở khóa Chương ${chapter.number} — ${chapter.comic.title} (Giảm ${quote.discountPercentApplied}%)`
+                  : `Mở khóa Chương ${chapter.number} — ${chapter.comic.title}`,
+                `unlock_chapter:${userId}:${chapterId}`,
+              )
+            : (await tx.user.findUnique({ where: { id: userId }, select: { coins: true } }))?.coins ?? 0;
+
+        const unlockRecord = await tx.chapterUnlock.create({
           data: {
-            userId: chapter.comic.authorId,
-            currency: 'COIN',
-            amount: authorShare,
-            source: 'author_revenue',
-            sourceId: chapterId,
-            balanceAfter: authorUpdated.coins,
-            note: `Doanh thu mở khóa Chương ${chapter.number} (${chapter.comic.title})`,
+            userId,
+            chapterId,
+            coinsSpent: quote.buyerCoinsToPay,
           },
         });
-      }
 
-      return {
-        unlocked: true,
-        coinsSpent: chapter.priceCoins,
-        remainingCoins,
-        authorShare,
-        notifyAuthor: authorShare > 0 && chapter.comic.authorId !== userId,
-        authorId: chapter.comic.authorId,
-        chapterNumber: Number(chapter.number),
-        comicTitle: chapter.comic.title,
-      };
-    });
+        let appliedAuthorShare = 0;
+        if (quote.authorShareCoins > 0 && chapter.comic.authorId !== userId) {
+          const authorRow = await tx.user.findUnique({
+            where: { id: chapter.comic.authorId },
+            select: { withdrawableCoins: true },
+          });
+          if (authorRow) {
+            const { nextBalance, appliedDelta } = clampSafeBalance(
+              authorRow.withdrawableCoins,
+              quote.authorShareCoins,
+              MAX_SAFE_COIN_BALANCE,
+            );
+            appliedAuthorShare = appliedDelta;
+            if (appliedDelta > 0) {
+              await tx.user.update({
+                where: { id: chapter.comic.authorId },
+                data: { withdrawableCoins: nextBalance },
+              });
+              await tx.rewardTransaction.create({
+                data: {
+                  userId: chapter.comic.authorId,
+                  currency: 'COIN',
+                  amount: appliedDelta,
+                  source: 'author_revenue',
+                  sourceId: unlockRecord.id,
+                  idempotencyKey: `author_revenue:${unlockRecord.id}`,
+                  balanceAfter: nextBalance,
+                  note: `Doanh thu mở khóa Chương ${chapter.number} (${chapter.comic.title} · ${quote.authorRevenuePercentApplied}%)`,
+                },
+              });
+            }
+          }
+        }
+
+        return {
+          unlocked: true,
+          coinsSpent: quote.buyerCoinsToPay,
+          remainingCoins,
+          authorShare: appliedAuthorShare,
+          notifyAuthor: appliedAuthorShare > 0 && chapter.comic.authorId !== userId,
+          authorId: chapter.comic.authorId,
+          chapterNumber: Number(chapter.number),
+          comicTitle: chapter.comic.title,
+        };
+      });
+    } catch (err) {
+      if (
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        (err as { code?: string }).code === 'P2002'
+      ) {
+        return { unlocked: true, coinsSpent: 0, alreadyUnlocked: true };
+      }
+      throw err;
+    }
 
     if (txResult.notifyAuthor && txResult.authorId) {
       this.notificationService
@@ -695,7 +760,11 @@ export class ChapterService {
 
     const isPremium = dto.isPremium !== undefined ? dto.isPremium : chapter.isPremium;
     const rawPrice = dto.priceCoins ?? (isPremium ? chapter.priceCoins || 10 : 0);
-    const priceCoins = isPremium ? Math.max(1, rawPrice) : 0;
+    const priceValidation = validateChapterPrice(isPremium, rawPrice);
+    if (!priceValidation.valid) {
+      throw new BadRequestException(priceValidation.error);
+    }
+    const priceCoins = priceValidation.priceCoins;
 
     if (role !== UserRole.ADMIN) {
       const unlockCount = await this.prisma.chapterUnlock.count({ where: { chapterId } });
